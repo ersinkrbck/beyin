@@ -6,6 +6,8 @@
   gider. Metin artık ayarlı modeli söyletiyor.
 - **`ruya`:** bayatlık taraması varsa `🛠️ 600-Arsenal/makine.md`'yi de okur.
 - **`kayit`:** oturum kimliği `CLAUDE_CODE_SESSION_ID`'den alınır (scratchpad yolu artık kimliği taşımıyor).
+- **`orkestra`:** iş sonunda karşı aileden inceleme turu artık zorunlu değil, tercihe bağlı; daha doğru sonuç verdiği,
+  süre ve maliyeti artırdığı söylenerek sorulur.
 - **`beyin-doktor`:** commit ve `git init` kendiliğinden yapılmaz, kullanıcıya söylenir.
 - **Belge:** `vault/CLAUDE.md` bilgi indeksinin açılışta basılmadığını söylüyor; `yz.md` zincir tablosu
   `routes.conf` ile aynı (agy'den kalkan Argon çıktı).

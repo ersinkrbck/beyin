@@ -54,8 +54,10 @@ ve işçiyi `bwrap` kafesinde koşturur. Kafeste dosya sisteminin tek yazılabil
 4. **Başlat:** bağımsız `yz is` çağrılarını `run_in_background` ile paralel başlatırım. Bitişi bildirim söyler,
    yoklama yapmam. Üst süre sınırı `routes.conf`'taki `is_timeout`; büyük iş parçalanır.
 5. **İncele:** işçinin raporu iddiadır. `git -C <worktree> diff <snap>` okurum, kabul ölçütünü **kendim** koşarım
-   (worktree'de ya da aldıktan sonra ana ağaçta). Kapı yalnız örneklediği kümeyi kanıtlar; kalıcı kod karşı aileden
-   bir incelemeden geçmeden "güvenli" sayılmaz, inceleme özellikle örneklem dışı yolları hedefler.
+   (worktree'de ya da aldıktan sonra ana ağaçta). Kapı yalnız örneklediği kümeyi kanıtlar.
+   **Ayrı inceleme turu tercihe bağlıdır:** kalıcı kodu karşı aileden bir modele inceletmek daha doğru sonuç verir,
+   çünkü kapının örneklemediği yollardaki sessiz hatayı da arar; karşılığında süre ve maliyet artar. Kararı
+   {{USER_NAME}} verir: Teyit adımında bu bedelle birlikte sorarım, istenmezse açmam. Açılırsa örneklem dışı yolları hedefler.
 6. **Al ya da at:** `yz is --al <id>` (git apply, commit yok) → `yz is --sil <id>`. Reddedileni `--sil` ile atarım
    ve nedenini söylerim. `yz is --liste` açık işleri gösterir. Al/sil logdan kabul/ret olarak okunur. Claude alt
    ajanının ve salt okunur `yz` işinin sonucunu ise elle yazarım: `yz sonuc <ref> kabul|ret|yukselt "neden"`.
