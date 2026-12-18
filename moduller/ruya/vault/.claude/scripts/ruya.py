@@ -198,6 +198,7 @@ def hafiza_dosyalari(cwdler: set[str]) -> list[Path]:
     ekle(VAULT / "CLAUDE.md")
     ekle(COMPANION / "Kurallar.md")
     ekle(COMPANION / "Threads.md")
+    ekle(VAULT / "🛠️ 600-Arsenal" / "makine.md")  # isteğe bağlı; yoksa atlanır
     for p in sorted(PROJECTS.glob("*/memory/*.md")):
         ekle(p)
     for cwd in sorted(cwdler):

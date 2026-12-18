@@ -21,14 +21,15 @@ sadece özet döner. "Aile" = fatura kesen hesap; `yz` çağırana geri yönlend
 
 | Komut | Zincir (çağıran atlanır) | Ne döner |
 |---|---|---|
-| `yz web "<soru>"` | agy argon-high → codex → claude haiku | ≤200 kelime + kaynak URL |
-| `yz oku <dosya\|url> ["odak"]` | agy argon-low → claude haiku → codex | Amaç/Yöntem/Bulgular/Sayılar/Bize dokunan |
-| `yz kod <dizin> "<soru>"` | agy argon-high → codex → claude sonnet | dosya:satır referanslı ≤300 kelime |
-| `yz sor "<soru>"` | agy argon-high → codex → claude sonnet | ≤400 kelime |
-| `yz denetle <plan> <dizin\|dosya>...` | agy argon-high → codex → claude opus | O1…On söz/teslim/kanıt/hüküm, ≤400 kelime |
+| `yz web "<soru>"` | agy neon-high → codex → agy sonnet-5.5-high → claude haiku | ≤200 kelime + kaynak URL |
+| `yz oku <dosya\|url> ["odak"]` | agy neon-low → claude haiku → codex | Amaç/Yöntem/Bulgular/Sayılar/Bize dokunan |
+| `yz kod <dizin> "<soru>"` | agy hydrogen-high → codex → agy sonnet-5.5-high → claude sonnet | dosya:satır referanslı ≤300 kelime |
+| `yz sor "<soru>"` | agy neon-high → codex → agy sonnet-5.5-high → claude sonnet | ≤400 kelime |
+| `yz denetle <plan> <dizin\|dosya>...` | agy neon-high → codex → agy opus-5.5-high → claude opus | O1…On söz/teslim/kanıt/hüküm, ≤400 kelime |
+| `yz is <repo> "<görev>"` | agy hydrogen-high → agy opus-5.5-high → claude opus | **yazar**: ayrı worktree'de değişiklik + rapor |
 | `yz log [--gun]` | — | çağrı, backend dağılımı, karakter, süre, tasarruf |
 
-Zincirdeki model adları bir makinedeki Ekim 2026 hâlidir; `agy models` ile kendi listeni doğrula ve
+Zincirdeki model adları bir makinedeki Aralık 2026 hâlidir; `agy models` ile kendi listeni doğrula ve
 `~/.config/yz/routes.conf`'u ona göre düzelt.
 
 Seçenekler: `--from claude|agy|codex` (Claude/Codex'te env otomatik; **Antigravity'den elle**),
@@ -47,9 +48,9 @@ Seçenekler: `--from claude|agy|codex` (Claude/Codex'te env otomatik; **Antigrav
 
 ## Bilinen sınırlar
 
-- Headless `agy` araç izni isteyemez; `read_url(*)` allow kuralı eklendi (2026-09-11), `web` agy'de.
-  Dosya yazma/komut izni yok → derleme `claude`'da (bkz. Threads). `oku` için girdi prompt'a gömülür
-  (<120 KB), izin gerekmez; >120 KB belgeler `agy`'de dosya okuma izni ister → codex'e düşer.
+- Headless `agy` araç izni isteyemez, isteyen araç çıktısız düşer. Bu yüzden salt okunur görevler de `bwrap`
+  kafesinde koşar: `/` salt okunur, yazılabilir yalnız yz'nin geçici dizini ve `~/.gemini`. `bwrap` yoksa agy
+  hop'u atlanır. `oku` girdisi <120 KB ise prompt'a gömülür.
 - Codex hafif model adı bilinmiyor; `gpt-5.5` + `model_reasoning_effort=low` kullanılıyor.
 - `yz` dış servise gönderir: `.env`, anahtar, gizli belge verme.
 - Zincirdeki her backend `timeout` ile çalışır (`routes.conf` `timeout=480`: üst sınıf model web'de 220-370 s

@@ -15,9 +15,9 @@ Eski sohbet arşivini beynin normal hattına sokar. İki kaynak var:
 
 Dışa aktarım dosyası yerelde okunur,
 sohbetler aylara bölünür ve `daily/import-YYYY-MM-part-NNN.md` dosyalarına yazılır.
-Akşam derleyicisi bu dosyaların içeriğini normal günlük loglar gibi okur ve özetleme için
-kullanıcının kendi Claude aboneliği üzerinden Claude'a gönderir. Dışa aktarım dosyasının
-kendisi yüklenmez ve veriler başka hiçbir yere gönderilmez.
+Akşam derleyicisi bu dosyaların içeriğini normal günlük loglar gibi okur ve özetleme için ayarlı
+modele gönderir: varsayılan Claude, `BEYIN_MODEL_RUNNER_COMPILE` (boşsa `BEYIN_MODEL_RUNNER`)
+`antigravity` ise agy üzerinden Google. Dışa aktarım dosyasının kendisi yüklenmez.
 
 Özel veya hassas sohbetler, kullanıcı tarih ya da anahtar kelime filtresiyle hariç tutmadıkça
 içe aktarıma ve sonraki derlemeye dahil olur.
@@ -28,9 +28,8 @@ Agent aşağıdaki adımları sırayla tamamlamak ZORUNDADIR. Kullanıcının iz
 dosyasını açmak, ayrıştırmak veya `daily/` altına dosya yazmak YASAKTIR.
 
 1. Agent veri akışını açıkça anlatmak ZORUNDADIR: dışa aktarım yerelde okunur, seçilen sohbetler
-   yerel `daily/` dosyalarına yazılır, akşam derleyicisi bu dosyaların içeriğini özetleme için
-   kullanıcının kendi Claude aboneliği üzerinden Claude'a gönderir. Bunun dışında hiçbir yere
-   yükleme veya gönderim yapılmaz.
+   yerel `daily/` dosyalarına yazılır, akşam derleyicisi içeriği ayarlı modele gönderir. Onay
+   istemeden önce hangi modelin ayarlı olduğunu kullanıcıyla netleştir ve adını söyle.
 2. Agent özel ve hassas sohbetlerin varsayılan olarak dahil olacağını söylemek ZORUNDADIR.
    Kullanıcıya başlangıç ve bitiş tarihi sınırı ile bir veya daha fazla anahtar kelimeden oluşan
    hariç tutma listesi sunmak ZORUNDADIR. Eşleşme büyük küçük harf duyarsızdır ve eşleşen
@@ -481,7 +480,7 @@ formatında yeniden dışa aktarmasını iste.
 - Yazılan ve atlanan sohbet sayılarını ayrı göster. Her parça dosyasının sohbet ve karakter
   sayısını betik çıktısından aktar.
 - `daily/import-*.md` dosyaları yereldir. Akşam derleyicisi içeriklerini özetleme için
-  kullanıcının kendi Claude aboneliği üzerinden Claude'a gönderir. Başka yere gönderim yapılmaz.
+  ayarlı modele (varsayılan Claude) gönderir.
 - Derleyici akşamları bir tur çalışır ve turda en çok 3 log işler. Uzun süredir yapay zekâ kullanan
   birinde yüzlerce parça çıkar; bu hızla aylar sürer. Bu yüzden **gece takvimi öner**: `beyin takvim`
   bekleyen parçayı sayar, "gece başına N, haftada M, ≈ X gecede biter" diye tahmin verir. Kullanıcı
@@ -490,7 +489,7 @@ formatında yeniden dışa aktarmasını iste.
 - Kullanıcı beklemek istemezse önce `python3 .claude/scripts/compile.py --dry-run`, sonra açık
   onayıyla `python3 .claude/scripts/compile.py` çalıştırılabilir. Her tur abonelik limitinden pay
   tüketir.
-- Kullanıcı içeriği Claude'a göndermek istemezse derleyiciyi çalıştırmamalı ve ilgili aylık parça
+- Kullanıcı içeriği o modele göndermek istemezse derleyiciyi çalıştırmamalı ve ilgili aylık parça
   dosyalarını akşam derlemesinden önce silmelidir.
 - 50 MB sınırı nedeniyle daha eski arşiv atlandıysa bunu açıkça söyle ve ayrı bir tarih aralığıyla
   ikinci tur isteyip istemediğini sor.

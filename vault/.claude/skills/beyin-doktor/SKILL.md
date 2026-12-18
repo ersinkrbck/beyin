@@ -188,7 +188,7 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo "git: var, kay
 
 🟢 repo var ve kaydedilmemiş dosya 50'nin altında. 🟡 50 üstü birikmiş. 🔴 repo yok, yani
 hafızanın geri alınabilir bir geçmişi yok.
-Düzeltme: repo yoksa `git init` ve ilk commit. Birikme varsa commit at.
+Düzeltme: kullanıcıya söyle. Repo yoksa `git init` ve ilk commit, birikme varsa commit; ikisini de o ister.
 
 ### 12. Sürüm dosyası
 
@@ -196,7 +196,7 @@ Düzeltme: repo yoksa `git init` ve ilk commit. Birikme varsa commit at.
 if [ -f .beyin-version ]; then echo "surum: $(head -1 .beyin-version)"; else echo "surum: DOSYA YOK, v1 vault"; fi
 ```
 
-🟢 `1.1.0` ya da üstü. 🟡 daha eski ya da dosya yok: yeni Beyin paketinin `kur.sh`'sini aynı
+🟢 `1.1.1` ya da üstü. 🟡 daha eski ya da dosya yok: yeni Beyin paketinin `kur.sh`'sini aynı
 modüllerle çalıştır. Mevcut dosyaların üzerine yazmaz; farklı olanların yanına `.yeni` koyar, birleştirme
 kullanıcının kararıdır.
 
@@ -357,7 +357,7 @@ Tüm kontroller bittikten sonra tek tablo bas:
 | Bilgi indeksi | 🟢 | 42 satır |
 | iCloud çakışmaları | ⚪ | Linux |
 | Git | 🟢 | repo var, 3 dosya kaydedilmemiş |
-| Sürüm | 🟢 | 1.1.0 |
+| Sürüm | 🟢 | 1.1.1 |
 | Kurallar | 🟢 | var, 24 satır |
 | Çift etkin kanca | 🔴 | SessionEnd 2 kez bağlı |
 | Sır yedeği artığı | 🟢 | temiz |

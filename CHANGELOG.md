@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 1.1.1 — 2026-12-18
+
+- **`gecmis-import`:** onay metni "yalnız Claude'a gider" diyordu; derleyici `antigravity` seçiliyse içerik Google'a
+  gider. Metin artık ayarlı modeli söyletiyor.
+- **`ruya`:** bayatlık taraması varsa `🛠️ 600-Arsenal/makine.md`'yi de okur.
+- **`kayit`:** oturum kimliği `CLAUDE_CODE_SESSION_ID`'den alınır (scratchpad yolu artık kimliği taşımıyor).
+- **`beyin-doktor`:** commit ve `git init` kendiliğinden yapılmaz, kullanıcıya söylenir.
+- **Belge:** `vault/CLAUDE.md` bilgi indeksinin açılışta basılmadığını söylüyor; `yz.md` zincir tablosu
+  `routes.conf` ile aynı (agy'den kalkan Argon çıktı).
+
 ## 1.1.0 — 2026-12-18
 
 - **Depo:** kurulum paketi kökte, zip yerine `git clone` + `./kur.sh`. Lisans MIT (`LICENSE`).

@@ -13,11 +13,10 @@ sessiz bir işlem; bu komut onu görünür kılar.
 
 ## 1. Oturum başlangıcını bul
 
-Oturum kimliği (UUID) sistem isteminde verilen scratchpad yolunun içinde:
-`/tmp/claude-*/<proje-slug>/<UUID>/scratchpad`
+Oturum kimliği `CLAUDE_CODE_SESSION_ID` ortam değişkeninde, transkript dosyası da bu adı taşır:
 
 ```bash
-SID=<scratchpad yolundaki UUID>
+SID=$CLAUDE_CODE_SESSION_ID
 T=$(ls $HOME/.claude/projects/*/$SID.jsonl 2>/dev/null | head -1)
 BASLANGIC=$(stat -c '%w' "$T" | cut -d'.' -f1)
 echo "oturum başlangıcı: $BASLANGIC"

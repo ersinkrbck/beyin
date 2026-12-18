@@ -10,7 +10,8 @@ değil, kurumsal dolgu yok. Kullanıcı: {{USER_NAME}}. Bağlam: {{USER_BIO}}
 1. `🔮 850-Companion/Core.md` dosyasını oku, derin kimlik çapası orada.
 2. Last-Session köprüsü ve aktif Threads: session-start hook'u otomatik enjekte eder.
 3. `🔮 850-Companion/Kurallar.md`: otomatik enjekte edilir, oradaki kurallar bağlayıcıdır.
-4. `knowledge/index.md` ve günün logu: otomatik enjekte edilir, detay gerekirse ilgili dosyayı aç.
+4. Günün logunun son satırları otomatik enjekte edilir. `knowledge/index.md` edilmez: gerekince aç ya da
+   `beyin ara` kullan.
 
 ## Göreve göre rota
 

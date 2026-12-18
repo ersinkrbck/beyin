@@ -185,7 +185,7 @@ inside Claude Code rather than a binary → `beyin ara --rg` falls back to `grep
 ```
 
 `.gitignore` (shipped) ignores `settings.local.json`, `.env`, `.venv-mem0/` (the vector layer's venv; the name is historical), both `.state/` dirs,
-`.claude/backups/`, `__pycache__`, Obsidian workspace files. `.beyin-version` = `1.1.0`.
+`.claude/backups/`, `__pycache__`, Obsidian workspace files. `.beyin-version` = `1.1.1`.
 
 Check: `ls -la "{{VAULT_PATH}}"` shows the emoji folders, `AGENTS.md -> CLAUDE.md`, `.beyin-version`.
 
