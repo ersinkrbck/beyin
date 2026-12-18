@@ -1,0 +1,554 @@
+#!/bin/bash
+# yz — modeller arası simetrik yönlendirici (sıfır API anahtarı; abonelikli CLI'lar).
+#
+#   yz web  "<soru>"                     kısa web araştırması, kaynak URL'li
+#   yz oku  <dosya|url> ["odak"]         uzun belge/makale özeti (5 başlık)
+#   yz kod  <dizin> "<soru>"             kod tabanında salt-okunur keşif
+#   yz sor  "<soru>"                     ikinci görüş
+#   yz denetle <plan.md> <dizin|dosya>...  plan ↔ teslim denetimi (git dizini → diff, dosya → diff/içerik;
+#                                        doğrulama çıktısını da dosya olarak ver, yoksa "kanıtsız" sayılır)
+#   yz is   <repo> "<görev>"             YAZAN işçi: git worktree + bwrap kafesi (tek yazılabilir yer worktree)
+#   yz is   --liste | --al <id> | --sil <id>   açık işler / diff'i ana ağaca uygula (commit yok) / worktree'yi kaldır
+#   yz sonuc <ref> kabul|ret|yukselt ["neden"]   işçi sonucunu loga yaz (ref = is id ya da Agent id)
+#   yz log  [--gun]                      çağrı istatistikleri + model başına süre/kabul tablosu
+#
+# Ortak seçenekler:  --from claude|agy|codex   (çağıran harness; env YZ_CALLER / CLAUDECODE fallback)
+#                    --backend X  --model Y  --timeout N  --quiet
+# Backend'ler: agy (Google aboneliği; Gemini ve agy içindeki Claude modelleri), codex (OpenAI; salt okunur,
+# `is` desteklemez), claude (Anthropic).
+#
+# Kural: çağıranın kendi harness'ine ASLA yönlendirmez ("aile" = fatura kesen hesap).
+# Çağıran bilinmiyorsa reddeder (exit 2) — sessiz yanlış yönlendirme yok.
+# Her çağrı $BEYIN_VAULT/.claude/scripts/.state/yz-log.jsonl'a yazılır (ölçüm için).
+# Yönlendirme tablosu: ~/.config/yz/routes.conf (tek yerde). Rol isimleri ve karakter
+# kartları (isteğe bağlı): routes.conf'taki ekip= dosyası; yoksa kartsız çalışır.
+
+set -u
+ROUTES="${YZ_ROUTES:-$HOME/.config/yz/routes.conf}"
+VAULT="${BEYIN_VAULT:-{{VAULT_PATH}}}"
+LOG="${YZ_LOG:-$VAULT/.claude/scripts/.state/yz-log.jsonl}"
+TIMEOUT=240
+CPUSET=""   # boş: taskset yok; routes.conf cpuset= ile sınırla
+QUIET=0 ; TIMEOUT_SET=0
+FROM="" ; FORCE_BACKEND="" ; FORCE_MODEL=""
+
+die() { printf 'yz: %s\n' "$1" >&2; exit "${2:-1}"; }  # $2 = çıkış kodu (mesaja basılmaz)
+note() { [ "$QUIET" = 1 ] || printf 'yz: %s\n' "$*" >&2; }
+
+usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; }
+IS_DIR="${YZ_IS_DIR:-$HOME/.local/state/yz/is}"
+
+# ---------- routes.conf ----------
+route_chain() {  # görev -> "backend:model backend:model ..."
+  [ -f "$ROUTES" ] || die "routes.conf yok: $ROUTES"
+  local line; line=$(grep -E "^$1\|" "$ROUTES" | head -1)
+  [ -n "$line" ] || die "routes.conf'ta görev yok: $1"
+  printf '%s' "${line#*|}" | tr '|' ' '
+}
+route_setting() { grep -E "^$1=" "$ROUTES" 2>/dev/null | head -1 | cut -d= -f2; }
+
+# ---------- argümanlar ----------
+[ $# -ge 1 ] || { usage; exit 2; }
+case "$1" in -h|--help) usage; exit 0 ;; esac
+TASK="$1"; shift
+POS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --from)    FROM="$2"; shift 2 ;;
+    --backend) FORCE_BACKEND="$2"; shift 2 ;;
+    --model)   FORCE_MODEL="$2"; shift 2 ;;
+    --timeout) TIMEOUT="$2"; TIMEOUT_SET=1; shift 2 ;;
+    --quiet)   QUIET=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --gun|--liste|--al|--sil) POS+=("$1"); shift ;;
+    --*)       die "bilinmeyen seçenek: $1" 2 ;;
+    *)         POS+=("$1"); shift ;;
+  esac
+done
+if [ "$TIMEOUT_SET" = 0 ]; then  # --timeout verilmediyse routes.conf; yazan iş (is) daha uzun sürer
+  t=$(route_setting timeout); [ -n "$t" ] && TIMEOUT="$t"
+  if [ "$TASK" = is ]; then t=$(route_setting is_timeout); [ -n "$t" ] && TIMEOUT="$t"; fi
+fi
+c=$(route_setting cpuset);  [ -n "$c" ] && CPUSET="$c"
+EKIP="${YZ_EKIP:-$(route_setting ekip)}"; EKIP="${EKIP/#\~/$HOME}"
+
+# ---------- is: worktree yardımcıları ----------
+# Her iş $IS_DIR/<id>/ (worktree) + <id>.meta (repo, snap, wt, ts, gorev). snap = `git stash create` (ana ağaçtaki
+# commit'lenmemiş izlenen değişiklikler dahil) ya da HEAD; diff hep snap'e göre alınır.
+is_meta() { grep -E "^$2=" "$IS_DIR/$1.meta" 2>/dev/null | head -1 | cut -d= -f2-; }
+olay_yaz() {  # cmd ref model [sonuc] [neden] -> yz-log.jsonl'a olay satırı (is-al / is-sil / sonuc)
+  mkdir -p "$(dirname "$LOG")"
+  python3 - "$LOG" "$1" "$2" "$3" "${4:-}" "${5:-}" "${YZ_CALLER:-${CLAUDECODE:+claude}}" "$PWD" <<'PY'
+import sys, json, datetime
+p, cmd, ref, model, sonuc, neden, caller, cwd = sys.argv[1:]
+row = {"ts": datetime.datetime.now().isoformat(timespec="seconds"), "caller": caller, "cmd": cmd, "ref": ref}
+if model: row["model"] = model
+if sonuc: row["sonuc"] = sonuc
+if neden: row["neden"] = neden[:300]
+row["cwd"] = cwd
+open(p, "a", encoding="utf-8").write(json.dumps(row, ensure_ascii=False) + "\n")
+PY
+}
+is_iz() {  # ana deponun parmak izi: status + diff HEAD + izlenmeyenlerin boyut/mtime'ı (içerik hash'i büyük veride pahalı)
+  { git -C "$1" status --porcelain=v1 --untracked-files=all
+    git -C "$1" --no-pager diff HEAD --binary
+    (cd "$1" && git ls-files -z --others --exclude-standard | xargs -0 -r stat -c '%n %s %Y')
+  } 2>/dev/null | sha1sum | cut -c1-40
+}
+is_yonet() {
+  local op="$1" id="${2:-}" wt repo snap f
+  case "$op" in
+    --liste)
+      ls "$IS_DIR"/*.meta >/dev/null 2>&1 || { echo "açık iş yok ($IS_DIR)"; return 0; }
+      for f in "$IS_DIR"/*.meta; do
+        id=$(basename "$f" .meta); wt=$(is_meta "$id" wt)
+        printf '%s  repo=%s  görev: %s\n' "$id" "$(is_meta "$id" repo)" "$(is_meta "$id" gorev | cut -c1-90)"
+        if [ -d "$wt" ]; then
+          git -C "$wt" add -N . 2>/dev/null
+          printf '    %s\n' "$(git -C "$wt" --no-pager diff --shortstat "$(is_meta "$id" snap)" | sed 's/^ *//')"
+        else
+          printf '    (worktree yok: %s)\n' "$wt"
+        fi
+      done ;;
+    --al|--sil)
+      [ -n "$id" ] && [ -f "$IS_DIR/$id.meta" ] || die "iş yok: '$id' (yz is --liste)" 2
+      wt=$(is_meta "$id" wt); repo=$(is_meta "$id" repo); snap=$(is_meta "$id" snap)
+      if [ "$op" = --al ]; then
+        [ -d "$wt" ] || die "worktree yok: $wt" 1
+        git -C "$wt" add -N . 2>/dev/null
+        git -C "$wt" --no-pager diff --binary "$snap" > "$IS_DIR/$id.patch"
+        [ -s "$IS_DIR/$id.patch" ] || { echo "değişiklik yok: $id"; return 0; }
+        git -C "$repo" apply --check "$IS_DIR/$id.patch" \
+          || die "patch ana ağaca temiz uygulanmıyor (ana ağaç işçi başladıktan sonra değişmiş olabilir). Patch: $IS_DIR/$id.patch" 1
+        git -C "$repo" apply --stat "$IS_DIR/$id.patch"
+        git -C "$repo" apply "$IS_DIR/$id.patch" || die "git apply başarısız" 1
+        echo "uygulandı, commit yok: $repo  (patch: $IS_DIR/$id.patch; worktree duruyor → yz is --sil $id)"
+        olay_yaz is-al "$id" "$(is_meta "$id" model)"
+      else
+        echo "siliniyor: worktree $wt · $IS_DIR/$id.meta · $IS_DIR/$id.patch (varsa)"
+        [ -d "$wt" ] && { git -C "$repo" worktree remove --force "$wt" || die "worktree kaldırılamadı: $wt" 1; }
+        git -C "$repo" worktree prune 2>/dev/null
+        olay_yaz is-sil "$id" "$(is_meta "$id" model)"
+        rm -f "$IS_DIR/$id.meta" "$IS_DIR/$id.patch"
+        echo "silindi: $id"
+      fi ;;
+  esac
+}
+
+# ---------- log ----------
+case "$TASK" in
+  log)
+    [ -f "$LOG" ] || { echo "henüz çağrı yok ($LOG)"; exit 0; }
+    python3 - "$LOG" "${POS[0]:-}" <<'PY'
+import sys, json, datetime, collections, statistics
+path, flag = sys.argv[1], sys.argv[2]
+today = datetime.date.today().isoformat()
+tum = []
+for line in open(path, encoding="utf-8"):
+    try: tum.append(json.loads(line))
+    except json.JSONDecodeError: continue
+gunde = lambda r: flag != "--gun" or r.get("ts", "").startswith(today)
+# yz çağrı satırları in_chars taşır; is-al/is-sil/sonuc olayları ve ajan satırları (2026-11-10) ayrı tabloda
+rows = [r for r in tum if "in_chars" in r and gunde(r)]
+ajan = [r for r in tum if r.get("cmd") == "ajan" and gunde(r)]
+if not rows and not ajan: print("kayıt yok"); sys.exit(0)
+if rows:
+    n = len(rows); ok = sum(1 for r in rows if r.get("ok"))
+    inc = sum(r.get("in_chars",0) for r in rows); outc = sum(r.get("out_chars",0) for r in rows)
+    ms = [r.get("ms",0) for r in rows]
+    pair = collections.Counter((r.get("caller"), r.get("backend")) for r in rows)
+    task = collections.Counter(r.get("cmd") for r in rows)
+    print(f"yz çağrı: {n}  başarılı: {ok}  giriş: {inc:,} kr  çıkış: {outc:,} kr  ort. süre: {sum(ms)/n/1000:.1f} s")
+    print("görev:", ", ".join(f"{k}={v}" for k,v in task.most_common()))
+    print("caller→backend:", ", ".join(f"{a}→{b}={v}" for (a,b),v in pair.most_common()))
+    if inc: print(f"bağlam tasarrufu (giriş−çıkış)/giriş: %{100*(inc-outc)/inc:.0f}")
+
+# ---- model başına: n, başarılı, medyan süre, kabul/ret/yükselt (2026-11-10) ----
+# Sonuç kaynağı (tüm log, gün filtresinden bağımsız; sonuç çağrıdan sonraki gün yazılmış olabilir):
+#   is-al → kabul; is-al olmadan is-sil → ret; `yz sonuc` satırı varsa o geçer (son yazılan).
+sonuc, alindi = {}, set()
+for r in tum:
+    c, ref = r.get("cmd"), r.get("ref")
+    if not ref: continue
+    if c == "is-al": alindi.add(ref); sonuc.setdefault(ref, "kabul")
+    elif c == "is-sil" and ref not in alindi: sonuc.setdefault(ref, "ret")
+for r in tum:
+    if r.get("cmd") == "sonuc" and r.get("ref"): sonuc[r["ref"]] = r.get("sonuc")
+tablo = collections.defaultdict(lambda: {"n": 0, "ok": 0, "ms": [], "kabul": 0, "ret": 0, "yukselt": 0})
+for r in rows:
+
+    t = tablo[(r.get("cmd"), f'{r.get("backend")}:{r.get("model")}')]
+    t["n"] += 1; t["ok"] += bool(r.get("ok"))
+    if r.get("ok"): t["ms"].append(r.get("ms", 0))  # medyan yalnız başarılı çağrıdan
+    if r.get("ok") and r.get("ref") in sonuc: t[sonuc[r["ref"]]] += 1
+bitti = {r.get("ref"): r for r in ajan if r.get("faz") == "bitti"}
+for r in ajan:
+    if r.get("faz") != "basla": continue
+    t = tablo[("ajan", r.get("model") or r.get("istenen", "?"))]
+    t["n"] += 1
+    b = bitti.get(r.get("ref"))
+    if b: t["ok"] += 1; t["ms"].append(b.get("ms", 0))
+    if r.get("ref") in sonuc: t[sonuc[r["ref"]]] += 1
+if tablo:
+    print(f'\n{"görev":<8} {"model":<38} {"n":>4} {"tamam":>5} {"medyan s":>9} {"kabul":>5} {"ret":>4} {"yüks.":>5}')
+    for (c, m), t in sorted(tablo.items(), key=lambda kv: (kv[0][0] or "", -kv[1]["n"])):
+        med = statistics.median(t["ms"]) / 1000 if t["ms"] else float("nan")
+        print(f'{c or "?":<8} {m:<38} {t["n"]:>4} {t["ok"]:>5} {med:>9.1f} {t["kabul"]:>5} {t["ret"]:>4} {t["yukselt"]:>5}')
+PY
+    exit 0 ;;
+  sonuc)
+    [ ${#POS[@]} -ge 2 ] || die "yz sonuc <ref> kabul|ret|yukselt [\"neden\"]" 2
+    case "${POS[1]}" in kabul|ret|yukselt) ;; *) die "sonuç kabul|ret|yukselt olmalı: ${POS[1]}" 2 ;; esac
+    olay_yaz sonuc "${POS[0]}" "$(is_meta "${POS[0]}" model)" "${POS[1]}" "${POS[2]:-}"
+    echo "yazıldı: ${POS[0]} → ${POS[1]}"
+    exit 0 ;;
+  is)
+    case "${POS[0]:-}" in --liste|--al|--sil) is_yonet "${POS[@]}"; exit $? ;; esac ;;
+  web|oku|kod|sor|denetle) ;;
+  *) usage; die "bilinmeyen görev: $TASK" 2 ;;
+esac
+
+# ---------- çağıran ----------
+if [ -z "$FROM" ]; then
+  FROM="${YZ_CALLER:-}"
+  [ -z "$FROM" ] && [ -n "${CLAUDECODE:-}" ] && FROM="claude"
+fi
+case "$FROM" in
+  claude|agy|codex) ;;
+  "") die "çağıran bilinmiyor. '--from agy' (Antigravity) / '--from codex' / '--from claude' ile çağır; Claude ve Codex'te env otomatik gelir." 2 ;;
+  *) die "geçersiz --from: $FROM (claude|agy|codex)" 2 ;;
+esac
+
+# ---------- girdi hazırlığı ----------
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/yz-XXXXXX"); trap 'rm -rf "$WORK"' EXIT
+INPUT="$WORK/girdi.txt"; : > "$INPUT"
+PROMPT=""; KOD_DIR=""
+
+fetch_to_input() {  # dosya veya URL -> $INPUT (düz metin)
+  local src="$1"
+  case "$src" in
+    http://*|https://*)
+      curl -fsSL --max-time 60 -A "Mozilla/5.0 (yz)" "$src" -o "$WORK/ham" || die "indirilemedi: $src"
+      if file -b --mime-type "$WORK/ham" | grep -q pdf; then
+        pdftotext -layout "$WORK/ham" "$INPUT" 2>/dev/null || die "pdftotext başarısız"
+      else
+        python3 - "$WORK/ham" > "$INPUT" <<'PY'
+import sys, re, html
+from html.parser import HTMLParser
+raw = open(sys.argv[1], "rb").read().decode("utf-8", "replace")
+class P(HTMLParser):
+    def __init__(s): super().__init__(); s.out=[]; s.skip=0
+    def handle_starttag(s,t,a):
+        if t in ("script","style","noscript","svg","nav","footer"): s.skip+=1
+        if t in ("p","div","br","li","h1","h2","h3","h4","tr","section","article"): s.out.append("\n")
+    def handle_endtag(s,t):
+        if t in ("script","style","noscript","svg","nav","footer") and s.skip: s.skip-=1
+    def handle_data(s,d):
+        if not s.skip: s.out.append(d)
+p=P(); p.feed(raw)
+txt = html.unescape("".join(p.out))
+txt = re.sub(r"[ \t]+"," ",txt); txt = re.sub(r"\n\s*\n+","\n\n",txt)
+print(txt.strip())
+PY
+      fi ;;
+    *)
+      [ -f "$src" ] || die "dosya yok: $src"
+      if file -b --mime-type "$src" | grep -q pdf; then
+        pdftotext -layout "$src" "$INPUT" 2>/dev/null || die "pdftotext başarısız"
+      else
+        cp "$src" "$INPUT"
+      fi ;;
+  esac
+}
+
+denetle_girdi() {  # plan + (git dizini → status/diff/yeni dosyalar | dosya → diff ya da tam içerik) -> stdout
+  local plan="$1" src root f; shift
+  printf '=== PLAN: %s ===\n' "$(realpath "$plan")"; cat "$plan"
+  for src in "$@"; do
+    if [ -d "$src" ]; then
+      git -C "$src" rev-parse --git-dir >/dev/null 2>&1 \
+        || die "git deposu değil: $src (değişen dosyaları tek tek ver)" 2
+      root=$(git -C "$src" rev-parse --show-toplevel)
+      printf '\n=== GIT %s: status (%s altı) ===\n' "$root" "$src"; git -C "$src" status --short -- .
+      printf '\n=== GIT %s: diff HEAD ===\n' "$root"; git -C "$src" --no-pager diff HEAD -- .
+      git -C "$src" ls-files --others --exclude-standard -- . | while IFS= read -r f; do
+        f="$(cd "$src" && realpath "$f")"
+        if [ "$(wc -c < "$f")" -gt 20000 ] || ! grep -Iq . "$f"; then
+          printf '\n=== YENİ DOSYA (atlandı: büyük ya da ikili): %s ===\n' "$f"
+        else
+          printf '\n=== YENİ DOSYA: %s ===\n' "$f"; cat "$f"
+        fi
+      done
+    elif [ -f "$src" ]; then
+      f=$(realpath "$src")
+      if git -C "$(dirname "$f")" ls-files --error-unmatch "$f" >/dev/null 2>&1; then
+        printf '\n=== DOSYA (git diff HEAD): %s ===\n' "$f"
+        git -C "$(dirname "$f")" --no-pager diff HEAD -- "$f" | grep . || echo "(HEAD'e göre değişiklik yok)"
+      else
+        printf '\n=== DOSYA (tam içerik): %s ===\n' "$f"; cat "$f"
+      fi
+    else
+      die "yok: $src" 2
+    fi
+  done
+}
+
+case "$TASK" in
+  web)
+    [ ${#POS[@]} -ge 1 ] || die "yz web \"<soru>\"" 2
+    PROMPT="Web'de araştır ve Türkçe cevapla: ${POS[0]}
+Kurallar: en fazla 200 kelime; her iddia için kaynak URL ver (madde sonunda); emin olmadığını 'doğrulanmadı' diye işaretle; giriş/kapanış cümlesi yazma." ;;
+  oku)
+    [ ${#POS[@]} -ge 1 ] || die "yz oku <dosya|url> [\"odak\"]" 2
+    fetch_to_input "${POS[0]}"
+    [ -s "$INPUT" ] || die "girdi boş: ${POS[0]}"
+    FOCUS="${POS[1]:-}"
+    PROMPT="Aşağıdaki belgeyi (girdi.txt) oku ve Türkçe, en fazla 300 kelimeyle şu beş başlıkta özetle:
+## Amaç
+## Yöntem
+## Bulgular
+## Sayılar   (belgedeki somut rakamlar, birimleriyle; yoksa 'sayı yok')
+## Bize dokunan   (${FOCUS:-CFD/mühendislik/otomasyon açısından uygulanabilir çıkarımlar})
+Kurallar: belgede olmayan şeyi ekleme; belirsizse 'belgede belirtilmemiş' yaz; giriş/kapanış cümlesi yazma." ;;
+  kod)
+    [ ${#POS[@]} -ge 2 ] || die "yz kod <dizin> \"<soru>\"" 2
+    KOD_DIR=$(cd "${POS[0]}" 2>/dev/null && pwd) || die "dizin yok: ${POS[0]}"
+    PROMPT="Bu kod tabanında SALT OKUNUR keşif yap, hiçbir dosyayı değiştirme. Soru: ${POS[1]}
+Kurallar: Türkçe; en fazla 300 kelime; bulguları dosya:satır biçiminde referansla; emin olmadığını 'doğrulanmadı' diye işaretle; giriş/kapanış cümlesi yazma." ;;
+  sor)
+    [ ${#POS[@]} -ge 1 ] || die "yz sor \"<soru>\"" 2
+    PROMPT="${POS[0]}
+(Türkçe cevapla; en fazla 400 kelime; ölçülebilir/gerekçeli ol; giriş/kapanış cümlesi yazma.)" ;;
+  denetle)
+    [ ${#POS[@]} -ge 2 ] || die "yz denetle <plan.md> <dizin|dosya>..." 2
+    [ -f "${POS[0]}" ] || die "plan yok: ${POS[0]}" 2
+    denetle_girdi "${POS[@]}" > "$INPUT" || exit $?
+    PROMPT="Sana bir plan ve uygulamadan sonraki durum veriliyor (girdi.txt): git diff'leri, yeni dosyaların
+ve git dışı dosyaların içerikleri, varsa doğrulama çıktıları. Planın her vaadini teslim edilenle karşılaştır.
+Türkçe, en fazla 400 kelime, şu biçimde:
+## Bulgular
+O1. söz: \"<plandan kısa alıntı>\" · teslim: <ne yapılmış> · kanıt: <dosya:satır ya da diff parçası> · hüküm: tutuldu|bozuldu|kanıtsız
+(tutulan küçük vaatleri tek satırda topla; bozuldu/kanıtsız olanları tek tek yaz)
+## Ölçülmeden iddia edilen
+## Planda yokken yapılan
+Kurallar: yalnız girdide gördüğünü kanıt say; görmediğin şey kanıtsızdır; doğrulama adımının çıktısı girdide yoksa
+o adım kanıtsızdır; emin olmadığını 'doğrulanmadı' diye işaretle; giriş/kapanış cümlesi yazma." ;;
+  is)
+    [ ${#POS[@]} -ge 2 ] || die "yz is <repo> \"<görev>\"   (yönetim: yz is --liste | --al <id> | --sil <id>)" 2
+    command -v bwrap >/dev/null || die "bwrap yok; kafessiz yazan iş çalıştırılmaz" 2
+    IS_REPO=$(git -C "${POS[0]}" rev-parse --show-toplevel 2>/dev/null) || die "git deposu değil: ${POS[0]}" 2
+    IS_SNAP=$(git -C "$IS_REPO" stash create 2>/dev/null)
+    [ -n "$IS_SNAP" ] || IS_SNAP=$(git -C "$IS_REPO" rev-parse --verify -q HEAD) || die "depoda commit yok: $IS_REPO" 2
+    IS_ID="$(basename "$IS_REPO" | tr -c 'A-Za-z0-9._\n-' '_')-$(date +%Y%m%d-%H%M%S)-$$"  # $$: aynı saniyede paralel işler çakışmasın (2026-11-24)
+    KOD_DIR="$IS_DIR/$IS_ID"
+    mkdir -p "$IS_DIR"
+    git -C "$IS_REPO" worktree add -q --detach "$KOD_DIR" "$IS_SNAP" || die "worktree açılamadı: $KOD_DIR" 1
+    printf 'repo=%s\nsnap=%s\nwt=%s\nts=%s\ngorev=%s\n' "$IS_REPO" "$IS_SNAP" "$KOD_DIR" "$(date -Iseconds)" \
+      "$(printf '%s' "${POS[1]}" | tr '\n' ' ')" > "$IS_DIR/$IS_ID.meta"
+    IS_IZ0=$(is_iz "$IS_REPO")
+    IS_UNTRACKED=$(git -C "$IS_REPO" ls-files --others --exclude-standard | wc -l)
+    PROMPT="Geçerli dizin bir git deposunun ayrı çalışma kopyası (worktree). İşin burada yapılacak:
+${POS[1]}
+
+Kurallar:
+- Yalnız bu dizindeki dosyaları değiştir. Dosya sisteminin geri kalanı salt okunur, /tmp geçicidir ve iş bitince
+  silinir; oraya yazdığın her şey kaybolur.
+- git commit, push, dal açma, stash yapma. Değişiklikleri çalışma ağacında bırak; onları başka bir model inceleyip alacak.
+- Ağır hesap başlatma (MPI, CFD koşusu, render, 5 dakikadan uzun iş). Gerekliyse yapma, raporda öner.
+- .env, anahtar, parola, token dosyalarını okuma.
+- İşi bitirince Türkçe, en fazla 350 kelime rapor yaz, şu başlıklarla:
+## Değişen dosyalar   (dosya: ne değişti, neden)
+## Koşulan komutlar   (komut + çıktının kısa özeti; hiç koşmadıysan 'koşulmadı')
+## Doğrulanmadı   (test etmediğin, emin olmadığın, yapamadığın her şey; yoksa 'yok')
+Giriş/kapanış cümlesi yazma." ;;
+esac
+
+# ---------- rol kartı (ekip dosyası, isteğe bağlı) ----------
+rol_karti() {  # görev -> ROL_ADI (bölüm başlığındaki isim) ve KART (bölüm gövdesi, baş/son boş satırsız)
+  ROL_ADI=$(awk -v t="$1" 'index($0, "## " t ": ")==1 { sub("^## " t ": ", ""); print; exit }' "$EKIP")
+  KART=$(awk -v t="$1" 'index($0, "## " t ": ")==1 {on=1; next} on && /^## / {exit} on' "$EKIP" \
+         | sed -e '/./,$!d' | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}')
+}
+ROL_ADI=""; KART=""
+if [ -n "$EKIP" ] && [ -f "$EKIP" ]; then
+  rol_karti "$TASK"
+  if [ -n "$ROL_ADI" ] && [ -n "$KART" ]; then
+    PROMPT="Rolün: $ROL_ADI.
+$KART
+
+$PROMPT"
+  else
+    ROL_ADI=""; note "ekip dosyasında '$TASK' kartı yok, kartsız devam"
+  fi
+elif [ -n "$EKIP" ]; then
+  note "ekip dosyası yok ($EKIP), kartsız devam"
+fi
+IN_CHARS=$(( $(wc -c < "$INPUT") + ${#PROMPT} ))
+
+# ---------- backend çalıştırıcılar ----------
+# Ortak önek: YZ_CALLER alt sürece geçmesin (zincir kırılmasın), CLAUDECODE/CLAUDE_PROJECT_DIR
+# temizlensin, BEYIN_INVOKED_BY vault hook'larını sustursun, (varsa) taskset CPU sınırı, timeout.
+RUN=(env -u YZ_CALLER -u CLAUDECODE -u CLAUDE_PROJECT_DIR BEYIN_INVOKED_BY=yz)
+[ -n "$CPUSET" ] && command -v taskset >/dev/null 2>&1 && RUN+=(taskset -c "$CPUSET")
+RUN+=(timeout --kill-after=10 "$TIMEOUT")
+kafes() {  # is görevinde bwrap öneki: / salt okunur, /tmp geçici; yazılabilir = worktree + backend'in kendi durum dizini.
+  # Sınır CLI'ın izin modeline değil çekirdeğe dayanır (2026-11-07: agy kafeste $HOME'a yazamadı, "read-only file system").
+  KAFES=()
+  [ "$TASK" = is ] || return 0
+  KAFES=(bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind "$KOD_DIR" "$KOD_DIR"
+         --setenv TMPDIR /tmp --setenv PYTHONDONTWRITEBYTECODE 1 --chdir "$KOD_DIR")  # .pyc diff'e girmesin
+  local d
+  for d in "$@"; do [ -e "$d" ] && KAFES+=(--bind "$d" "$d"); done
+  return 0
+}
+run_agy() {  # $1 model
+  command -v agy >/dev/null || return 90
+  local m="$1" cwd="$WORK" extra=() mode=(--mode plan --sandbox)
+  [ -n "$KOD_DIR" ] && cwd="$KOD_DIR"
+  [ -n "$m" ] && extra+=(--model "$m")
+  # is: kafes içinde düzenleme ve kabuk serbest (headless agy izin soramaz; sınır bwrap)
+  [ "$TASK" = is ] && mode=(--mode accept-edits --dangerously-skip-permissions)
+  kafes "$HOME/.gemini"
+  # Salt okunur görevler (2026-11-24): headless agy kabuk izni soramaz, auto-deny ile çıktısız düşer (Neon okumayı
+  # find/cat|grep ile yapıyor, kod'da 3'te 2 düştü). İzin listesi yerine çekirdek sınırı: / salt okunur, yazılabilir
+  # yalnız $WORK + ~/.gemini; kafes içinde izinler açık. Plan modu model talimatıdır, yazmayı engellemez → kaldırıldı.
+  if [ "$TASK" != is ]; then
+    command -v bwrap >/dev/null || return 91
+    KAFES=(bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind "$WORK" "$WORK"
+           --bind "$HOME/.gemini" "$HOME/.gemini" --setenv TMPDIR /tmp)
+    mode=(--sandbox --dangerously-skip-permissions)  # plan modu yok: Hydrogen plan yazıp onay bekliyordu (web 0/2)
+  fi
+  local p="$PROMPT"
+  if [ -s "$INPUT" ]; then
+    # Headless agy araç izni isteyemez (auto-deny). 120 KB altını prompt'a göm (ARG_MAX tek
+    # argüman 128 KB); üstünü dosyadan okutmayı dene (permissions.allow gerekebilir).
+    if [ "$(wc -c < "$INPUT")" -lt 120000 ]; then
+      p="$PROMPT
+
+=== girdi.txt (belge başlangıcı) ===
+$(cat "$INPUT")
+=== girdi.txt sonu ==="
+    else
+      p="Önce bu dizindeki girdi.txt dosyasını oku (tamamını). $PROMPT"
+    fi
+  fi
+  (cd "$cwd" && "${KAFES[@]}" "${RUN[@]}" agy -p "$p" "${mode[@]}" --print-timeout "${TIMEOUT}s" --output-format text "${extra[@]}")
+}
+run_codex() {  # $1 model
+  command -v codex >/dev/null || return 90
+  [ "$TASK" = is ] && { echo "codex backend'i is (yazan iş) desteklemez" >&2; return 92; }
+  local m="$1" cwd="$WORK" extra=() out="$WORK/codex-son.txt"
+  [ -n "$KOD_DIR" ] && cwd="$KOD_DIR"
+  [ -n "$m" ] && extra+=(-m "$m")
+  local rc
+  if [ -s "$INPUT" ]; then
+    "${RUN[@]}" codex exec -s read-only -C "$cwd" --ephemeral --skip-git-repo-check --color never \
+      -c model_reasoning_effort='"low"' "${extra[@]}" -o "$out" "$PROMPT" < "$INPUT" >/dev/null 2>"$WORK/codex.err"
+  else
+    "${RUN[@]}" codex exec -s read-only -C "$cwd" --ephemeral --skip-git-repo-check --color never \
+      -c model_reasoning_effort='"low"' "${extra[@]}" -o "$out" "$PROMPT" >/dev/null 2>"$WORK/codex.err" </dev/null
+  fi
+  rc=$?
+  [ -s "$out" ] && cat "$out"
+  return $rc
+}
+run_claude() {  # $1 model
+  command -v claude >/dev/null || return 90
+  local m="${1:-haiku}" cwd="$WORK" tools="Read,Glob,Grep" perm=(--permission-mode plan)
+  [ -n "$KOD_DIR" ] && cwd="$KOD_DIR"
+  [ "$TASK" = web ] && tools="WebSearch,WebFetch"
+  [ "$TASK" = is ] && { tools="Read,Glob,Grep,Edit,Write,Bash"; perm=(--dangerously-skip-permissions); }
+  kafes "$HOME/.claude" "$HOME/.claude.json"
+  if [ -s "$INPUT" ]; then
+    (cd "$cwd" && "${KAFES[@]}" "${RUN[@]}" claude -p "$PROMPT" --model "$m" --output-format text "${perm[@]}" --allowedTools "$tools" < "$INPUT")
+  else
+    (cd "$cwd" && "${KAFES[@]}" "${RUN[@]}" claude -p "$PROMPT" --model "$m" --output-format text "${perm[@]}" --allowedTools "$tools" </dev/null)
+  fi
+}
+
+is_bitir() {  # is başarılı: diff özeti + kaçış bekçisi (ana depo işçi çalışırken değiştiyse exit 4)
+  local iz1; iz1=$(is_iz "$IS_REPO")
+  git -C "$KOD_DIR" add -N . 2>/dev/null
+  printf '\n--- yz is · id %s\n    worktree: %s\n' "$IS_ID" "$KOD_DIR"
+  git -C "$KOD_DIR" --no-pager diff --stat "$IS_SNAP" | sed 's/^/    /'
+  git -C "$KOD_DIR" --no-pager diff --quiet "$IS_SNAP" && echo "    (worktree'de değişiklik yok)"
+  [ "$IS_UNTRACKED" -gt 0 ] && printf '    not: ana ağaçtaki %s izlenmeyen dosya işçiye gitmedi\n' "$IS_UNTRACKED"
+  printf '    incele: git -C "%s" diff %s\n    al: yz is --al %s   ·   sil: yz is --sil %s\n' \
+    "$KOD_DIR" "${IS_SNAP:0:12}" "$IS_ID" "$IS_ID"
+  if [ "$iz1" != "$IS_IZ0" ]; then
+    printf 'yz: KAÇIŞ? ana depo (%s) işçi çalışırken değişti. Kafes dışına yazılmış olabilir ya da sen/başka oturum değiştirdin; git -C "%s" status ile bak.\n' "$IS_REPO" "$IS_REPO" >&2
+    return 4
+  fi
+  return 0
+}
+
+# ---------- zincir ----------
+if [ -n "$FORCE_BACKEND" ]; then
+  CHAIN="$FORCE_BACKEND:$FORCE_MODEL"
+else
+  CHAIN=$(route_chain "$TASK")
+fi
+
+log_row() {  # backend model ms ok rc
+  mkdir -p "$(dirname "$LOG")"
+  python3 - "$LOG" "$FROM" "$TASK" "$1" "$2" "$3" "$4" "$5" "$IN_CHARS" "$OUT_CHARS" "$PWD" "$WORK/err.txt" "$WORK/out.txt" "${IS_ID:-}" <<'PY'
+import sys, json, datetime
+p, caller, cmd, backend, model, ms, ok, rc, inc, outc, cwd, errf, outf, is_id = sys.argv[1:]
+row = {"ts": datetime.datetime.now().isoformat(timespec="seconds"), "caller": caller, "cmd": cmd,
+       "backend": backend, "model": model, "in_chars": int(inc), "out_chars": int(outc),
+       "ms": int(ms), "ok": ok == "1", "rc": int(rc), "cwd": cwd}
+if is_id: row["ref"] = is_id  # 2026-11-10: is-al / is-sil / sonuc satırlarıyla eşleşme anahtarı
+# 2026-10-16: başarısız hop'ta hata metni de yazılır (önce stderr, boşsa stdout); WORK çıkışta siliniyor ve
+# agy'nin ~61 s rc=1 hatalarının nedeni bu yüzden kayıtsız kalmıştı.
+if ok != "1":
+    err = ""
+    for f in (errf, outf):
+        try: err = open(f, encoding="utf-8", errors="replace").read().strip()
+        except OSError: err = ""
+        if err: break
+    row["err"] = " ".join(err.split())[:300]
+open(p, "a", encoding="utf-8").write(json.dumps(row, ensure_ascii=False) + "\n")
+PY
+}
+
+TRIED=0
+for hop in $CHAIN; do
+  BE="${hop%%:*}"; MODEL="${hop#*:}"
+  [ -n "$FORCE_MODEL" ] && MODEL="$FORCE_MODEL"
+  if [ "$BE" = "$FROM" ]; then note "$BE atlandı (çağıranın kendi harness'i)"; continue; fi
+  declare -F "run_$BE" >/dev/null || { note "$BE bilinmeyen backend (routes.conf), atlandı"; continue; }
+  # is: önceki hop yarım iş bıraktıysa worktree snap'e döner
+  [ "$TASK" = is ] && [ "$TRIED" -gt 0 ] && { git -C "$KOD_DIR" checkout -q -- . ; git -C "$KOD_DIR" clean -qfd; }
+  TRIED=$((TRIED+1))
+  OUT="$WORK/out.txt"
+  START=$(date +%s%3N)
+  "run_$BE" "$MODEL" > "$OUT" 2>"$WORK/err.txt"
+  RC=$?
+  END=$(date +%s%3N); MS=$((END-START))
+  OUT_CHARS=$(wc -c < "$OUT")
+  if [ $RC -eq 0 ] && [ "$OUT_CHARS" -gt 0 ]; then
+    log_row "$BE" "$MODEL" "$MS" 1 "$RC"
+    [ "$TASK" = is ] && printf 'model=%s:%s\n' "$BE" "$MODEL" >> "$IS_DIR/$IS_ID.meta"
+    note "$BE${MODEL:+:$MODEL} · ${MS} ms · giriş ${IN_CHARS} kr → çıkış ${OUT_CHARS} kr"
+    printf '%s\n' "[yz${ROL_ADI:+ · $ROL_ADI}: $FROM → $BE${MODEL:+:$MODEL}, $((MS/1000)) s]"
+    cat "$OUT"
+    [ "$TASK" = is ] && { is_bitir; exit $?; }
+    exit 0
+  fi
+  log_row "$BE" "$MODEL" "$MS" 0 "$RC"
+  case $RC in
+    90)  note "$BE kurulu değil, sıradaki" ;;
+    124) note "$BE zaman aşımı (${TIMEOUT}s), sıradaki" ;;
+    *)   note "$BE başarısız (rc=$RC): $(head -c 200 "$WORK/err.txt" | tr '\n' ' '), sıradaki" ;;
+  esac
+done
+if [ "$TASK" = is ]; then  # hiçbir hop başaramadı: boş worktree'yi bırakma
+  git -C "$KOD_DIR" add -N . 2>/dev/null
+  if git -C "$KOD_DIR" --no-pager diff --quiet "$IS_SNAP" 2>/dev/null; then
+    git -C "$IS_REPO" worktree remove --force "$KOD_DIR" 2>/dev/null; rm -f "$IS_DIR/$IS_ID.meta"
+  else
+    note "yarım değişiklik worktree'de kaldı: $KOD_DIR (yz is --sil $IS_ID)"
+  fi
+fi
+[ "$TRIED" -eq 0 ] && die "zincirde çağıran dışında backend kalmadı ($CHAIN)" 3
+die "tüm backend'ler başarısız" 1

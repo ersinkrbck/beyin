@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""indir-gofile — bir gofile.io paylaşım linkindeki dosyaları çözer.
+
+Gofile'ın gerçek dosya linkleri bir API'nin arkasında. Bu araç:
+  1. Misafir (guest) hesap token'ı alır,
+  2. /contents ile klasör içeriğini çeker,
+  3. Her dosyanın doğrudan linkini `indir` ile paralel indirir.
+
+API iki şey ister:
+  * accountToken — otomatik alınır (POST /accounts)
+  * wt (website token) — gofile'ın sayfa JavaScript'i üretir, otomatik alınamaz.
+    Bir kez tarayıcıdan alıp buraya koy:  ~/.config/indir/gofile-wt
+    ya da GOFILE_WT ortam değişkeni. Nasıl alınacağı: --wt-nasil
+
+Kullanım:
+  indir-gofile <gofile-linki> [-o dizin] [-n parça] [-p parola] [--liste]
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+API = "https://api.gofile.io"
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
+WT_YOL = os.path.expanduser("~/.config/indir/gofile-wt")
+
+WT_NASIL = f"""\
+wt (website token) nasıl alınır — bir kez yapılır, uzun süre geçerli:
+
+  1. Tarayıcıda herhangi bir gofile.io/d/... linkini aç.
+  2. F12 ile geliştirici araçlarını aç, "Network" (Ağ) sekmesine geç.
+  3. Sayfayı yenile. İstekler arasında "api.gofile.io/contents/..." olanı bul.
+  4. İsteğin URL'sinde "?wt=XXXXXXXX" parçası var. XXXXXXXX kısmını kopyala.
+  5. Kaydet:
+
+       mkdir -p {os.path.dirname(WT_YOL)}
+       echo 'XXXXXXXX' > {WT_YOL}
+
+Not: gofile bu token'ı değiştirirse API "error-wrongToken" döner; adımı tekrarla.
+"""
+
+
+def hata(msg, kod=1):
+    print(f"indir-gofile: {msg}", file=sys.stderr)
+    sys.exit(kod)
+
+
+def istek(url, token=None, veri=None):
+    basliklar = {"User-Agent": UA, "Accept": "application/json"}
+    if token:
+        basliklar["Authorization"] = f"Bearer {token}"
+    gonder = None
+    if veri is not None:
+        basliklar["Content-Type"] = "application/json"
+        gonder = json.dumps(veri).encode()
+    r = urllib.request.Request(url, data=gonder, headers=basliklar,
+                               method="POST" if veri is not None else "GET")
+    try:
+        with urllib.request.urlopen(r, timeout=45) as y:
+            return json.loads(y.read().decode())
+    except urllib.error.HTTPError as e:
+        govde = e.read().decode(errors="replace")[:200]
+        hata(f"HTTP {e.code} — {govde}")
+    except urllib.error.URLError as e:
+        hata(f"ağ hatası: {e.reason}")
+    except json.JSONDecodeError:
+        hata("sunucu JSON döndürmedi (gofile API değişmiş olabilir)")
+
+
+def wt_bul(elle=None):
+    if elle:
+        return elle.strip()
+    if os.environ.get("GOFILE_WT"):
+        return os.environ["GOFILE_WT"].strip()
+    if os.path.exists(WT_YOL):
+        with open(WT_YOL) as f:
+            d = f.read().strip()
+            if d:
+                return d
+    return None
+
+
+def icerik_id(link):
+    link = link.split("?")[0].rstrip("/")
+    if "gofile.io" not in link:
+        hata(f"gofile linki değil: {link}")
+    parca = link.split("/")
+    if "d" in parca:
+        return parca[parca.index("d") + 1]
+    return parca[-1]
+
+
+def dosyalari_topla(dugum, yol=""):
+    """contents yanıtını gezip (göreli yol, ad, link, boyut) listesi döndürür."""
+    cikti = []
+    tur = dugum.get("type")
+    if tur == "file":
+        cikti.append((yol, dugum.get("name", "dosya"),
+                      dugum.get("link", ""), dugum.get("size", 0)))
+    elif tur == "folder":
+        alt_yol = os.path.join(yol, dugum.get("name", "")) if yol or dugum.get("name") else yol
+        cocuklar = dugum.get("children") or {}
+        if isinstance(cocuklar, dict):
+            cocuklar = cocuklar.values()
+        for c in cocuklar:
+            cikti += dosyalari_topla(c, alt_yol)
+    return cikti
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("link", nargs="?")
+    ap.add_argument("-o", dest="dizin", default=".", help="hedef dizin")
+    ap.add_argument("-n", dest="parca", default="16", help="parça sayısı")
+    ap.add_argument("-p", dest="parola", default=None, help="klasör parolası")
+    ap.add_argument("--wt", dest="wt", default=None, help="website token")
+    ap.add_argument("--liste", action="store_true", help="indirme, sadece listele")
+    ap.add_argument("--wt-nasil", action="store_true")
+    ap.add_argument("-h", "--help", action="store_true")
+    a = ap.parse_args()
+
+    if a.wt_nasil:
+        print(WT_NASIL)
+        return
+    if a.help or not a.link:
+        print(__doc__)
+        return
+
+    wt = wt_bul(a.wt)
+    if not wt:
+        hata("wt (website token) yok.\n"
+             "         'indir-gofile --wt-nasil' komutu nasıl alınacağını anlatıyor.")
+
+    cid = icerik_id(a.link)
+
+    # 1) misafir hesap token'ı
+    y = istek(f"{API}/accounts", veri={})
+    if y.get("status") != "ok":
+        hata(f"hesap token'ı alınamadı: {y.get('status')}")
+    token = y["data"]["token"]
+
+    # 2) klasör içeriği
+    url = f"{API}/contents/{cid}?wt={wt}"
+    if a.parola:
+        url += "&password=" + hashlib.sha256(a.parola.encode()).hexdigest()
+    y = istek(url, token=token)
+
+    durum = y.get("status")
+    if durum != "ok":
+        if durum == "error-passwordRequired":
+            hata("bu klasör parolalı: -p <parola> ekle")
+        if durum == "error-notPremium":
+            hata("gofile API bu içeriği misafir hesaba vermiyor (error-notPremium).\n"
+                 "         wt güncel mi kontrol et: indir-gofile --wt-nasil")
+        if durum in ("error-notFound", "error-wrongToken"):
+            hata(f"API '{durum}' döndü — link yanlış ya da wt eskimiş "
+                 f"(indir-gofile --wt-nasil)")
+        hata(f"API hatası: {durum}")
+
+    dosyalar = dosyalari_topla(y["data"])
+    if not dosyalar:
+        hata("bu linkte indirilebilir dosya bulunamadı")
+
+    toplam = sum(d[3] for d in dosyalar)
+    print(f"{len(dosyalar)} dosya, toplam {toplam / 1048576:.1f} MB\n")
+    for _, ad, _, boy in dosyalar:
+        print(f"  {boy / 1048576:8.1f} MB  {ad}")
+    print()
+
+    if a.liste:
+        return
+
+    # 3) her dosyayı `indir` ile paralel çek; gofile çerez ister
+    cerez = f"accountToken={token}"
+    hatali = 0
+    for goreli, ad, link, _ in dosyalar:
+        if not link:
+            print(f"atlandı (link yok): {ad}", file=sys.stderr)
+            hatali += 1
+            continue
+        hedef_dizin = os.path.join(a.dizin, goreli) if goreli else a.dizin
+        os.makedirs(hedef_dizin, exist_ok=True)
+        hedef = os.path.join(hedef_dizin, ad)
+        print(f"--> {ad}")
+        r = subprocess.run(["indir", link, "-o", hedef, "-n", a.parca,
+                            "-H", f"Cookie: {cerez}"])
+        if r.returncode != 0:
+            hatali += 1
+
+    sys.exit(1 if hatali else 0)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\ndurduruldu", file=sys.stderr)
+        sys.exit(130)

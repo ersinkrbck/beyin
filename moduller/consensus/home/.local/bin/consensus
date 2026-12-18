@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Consensus akademik arama API'si — terminalden, önbellekli, kullanım sayaçlı.
+
+Neden var: Consensus ücretsiz planı ayda **30 kredi** veriyor ve REST API ile MCP
+sunucusu bu havuzu PAYLAŞIYOR. Sunucu kalan kotayı söylemiyor — 29 Eyl 2026 ölçümü:
+yanıt başlıkları yalnız date/server/content-length/content-type/via/alt-svc; hiçbir
+X-RateLimit-* yok. Bu yüzden:
+  - her gerçek çağrı yerel bir günlüğe yazılır (~/.local/state/consensus/),
+  - aynı sorgu ikinci kez kota harcamaz (önbellek: ~/.cache/consensus/),
+  - 44,8 KB'lık ham JSON ekrana dökülmez, tabloya indirgenir.
+
+Ölçülenler (29 Eyl 2026, tek çağrı): 1 çağrı = 1 kredi (30 → 29), 19 sonuç döndü
+(page_size 20), yanıt 44,8 KB, süre 23,5 s.
+
+UYARI — sayacın kör noktası: MCP çağrıları OAuth ile doğrudan sunucuya gider, bu
+betikten geçmez. İki kanal birden açıkken buradaki sayı ALT SINIRDIR; gerçek kalan
+yalnızca consensus.app dashboard'ındaki "current period" grafiğinde görünür.
+
+Kullanım:
+    consensus ara "sorgu" [seçenekler]
+    consensus kota
+    consensus onbellek [--temizle]
+
+Anahtar: $CONSENSUS_API_KEY (~/.zsh/.zshenv içinde tanımlı).
+Kılavuz: bu klasördeki consensus.md
+"""
+import argparse, hashlib, json, os, shutil, sys, textwrap, time
+import urllib.error, urllib.parse, urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+UC = "https://api.consensus.app/v1/search"
+ONBELLEK = Path.home() / ".cache" / "consensus"
+GUNLUK = Path.home() / ".local" / "state" / "consensus" / "kullanim.jsonl"
+AYLIK_KREDI = 30            # ücretsiz plan; plan değişirse burayı güncelle
+UYARI_ESIGI = 25            # bu sayıdan sonra ekrana uyarı yazar — engellemez
+ZAMAN_ASIMI = 90            # ölçülen süre 23,5 s; pay bırakıldı
+
+# argparse seçeneği -> API parametresi. Bayraklar (store_true) API'ye "true" gider.
+ESLEME = {
+    "yil_min": "year_min", "yil_max": "year_max",
+    "ay_min": "month_min", "ay_max": "month_max",
+    "tur": "study_types", "sjr_max": "sjr_max", "sjr_min": "sjr_min",
+    "atif_min": "citation_min", "ornek_min": "sample_size_min",
+    "alan": "domain", "dergi": "journal_name", "yayinci": "publisher_name",
+    "ulke": "country", "sayfa": "page",
+    "insan": "human", "kontrollu": "controlled",
+    "acik_erisim": "open_access", "on_baski_haric": "exclude_preprints",
+    "klinik_kilavuz": "clinical_guideline", "tibbi_mod": "medical_mode",
+    "skor": "include_semantic_score", "tam_metin": "include_full_text_chunks",
+}
+
+
+def anahtar():
+    a = os.environ.get("CONSENSUS_API_KEY", "").strip()
+    if not a:
+        cik("CONSENSUS_API_KEY tanımlı değil.\n"
+            "  ~/.zsh/.zshenv içinde export edilmiş olmalı. Etkileşimsiz kabuktan\n"
+            "  çalıştırıyorsan .zshrc okunmaz — anahtar .zshenv'de olmalı.")
+    return a
+
+
+def cik(mesaj, kod=1):
+    print(f"hata: {mesaj}", file=sys.stderr)
+    sys.exit(kod)
+
+
+def parametreler(a):
+    """argparse nesnesinden API sorgu parametrelerini üretir."""
+    p = {"query": a.sorgu}
+    for nitelik, api_adi in ESLEME.items():
+        d = getattr(a, nitelik, None)
+        if d is None or d is False:
+            continue
+        p[api_adi] = "true" if d is True else str(d)
+    return p
+
+
+def iz(p):
+    """Sorgu + parametrelerden kararlı bir önbellek adı."""
+    ham = json.dumps(p, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(ham.encode("utf-8")).hexdigest()
+
+
+def ag(p, anah):
+    """Tek API çağrısı. Kota harcayan tek yer burası."""
+    url = UC + "?" + urllib.parse.urlencode(p)
+    istek = urllib.request.Request(url, headers={"x-api-key": anah})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(istek, timeout=ZAMAN_ASIMI) as y:
+            veri = json.loads(y.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        govde = e.read().decode("utf-8", "replace")[:300]
+        if e.code == 401:
+            cik(f"401 — anahtar geçersiz ya da süresi dolmuş.\n  {govde}")
+        if e.code in (402, 403):
+            cik(f"{e.code} — kota bitmiş ya da bu özellik planında yok "
+                f"(örn. --tam-metin ücretli).\n  {govde}")
+        if e.code == 429:
+            cik(f"429 — hız sınırı. Biraz bekleyip tekrar dene.\n  {govde}")
+        cik(f"HTTP {e.code}\n  {govde}")
+    except urllib.error.URLError as e:
+        cik(f"ağ hatası: {e.reason}")
+    return veri, time.time() - t0
+
+
+def gunlukle(p, veri):
+    GUNLUK.parent.mkdir(parents=True, exist_ok=True)
+    kayit = {
+        "zaman": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "sorgu": p.get("query", ""),
+        "sayfa": int(p.get("page", 0)),
+        "sonuc": len(veri.get("results", [])),
+    }
+    with GUNLUK.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(kayit, ensure_ascii=False) + "\n")
+
+
+def kayitlar():
+    if not GUNLUK.exists():
+        return []
+    out = []
+    for satir in GUNLUK.read_text(encoding="utf-8").splitlines():
+        satir = satir.strip()
+        if satir:
+            try:
+                out.append(json.loads(satir))
+            except json.JSONDecodeError:
+                pass
+    return out
+
+
+def bu_ay(kk):
+    simdi = datetime.now(timezone.utc)
+    return [k for k in kk
+            if k["zaman"][:7] == f"{simdi.year:04d}-{simdi.month:02d}"]
+
+
+def kirp(s, n):
+    s = (s or "").replace("\n", " ").strip()
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def tablo(veri, p, onbellekten, sure):
+    r = veri.get("results", [])
+    gen = shutil.get_terminal_size((100, 24)).columns
+    bas_gen = max(30, gen - 46)
+
+    kaynak = "önbellek" if onbellekten else f"API, {sure:.1f} s"
+    satirlar = [f"sorgu: {p['query']}"]
+    ek = {k: v for k, v in p.items() if k != "query"}
+    if ek:
+        satirlar.append("filtre: " + ", ".join(f"{k}={v}" for k, v in sorted(ek.items())))
+    satirlar.append(f"{len(r)} sonuç  ·  sayfa {veri.get('page', 0)}"
+                    f"  ·  son sayfa: {'evet' if veri.get('is_end') else 'hayır'}"
+                    f"  ·  [{kaynak}]")
+    satirlar.append("")
+    satirlar.append(f"{'#':>2}  {'yıl':>4}  {'atıf':>5}  {'Q':>2}  "
+                    f"{'tür':<16}  {'dergi':<24}  başlık")
+    satirlar.append("-" * min(gen, 120))
+
+    doisiz = []
+    for i, m in enumerate(r, 1):
+        q = m.get("sjr_best_quartile")
+        satirlar.append(
+            f"{i:>2}  {str(m.get('publish_year') or '?'):>4}  "
+            f"{str(m.get('citation_count') if m.get('citation_count') is not None else '?'):>5}  "
+            f"{('Q'+str(q)) if q else ' -':>2}  "
+            f"{kirp(m.get('study_type'), 16):<16}  "
+            f"{kirp(m.get('journal_name'), 24):<24}  "
+            f"{kirp(m.get('title'), bas_gen)}")
+        if not (m.get("doi") or "").strip():
+            doisiz.append(i)
+
+    if doisiz:
+        satirlar.append("")
+        satirlar.append(f"DOI'si olmayan kayıtlar: {', '.join(map(str, doisiz))}"
+                        "  (künye doğrulamada başlık aramasına düşerler)")
+    return "\n".join(satirlar)
+
+
+def ozetler(veri, gen=None):
+    gen = gen or shutil.get_terminal_size((100, 24)).columns
+    out = ["", "ÖZETLER"]
+    for i, m in enumerate(veri.get("results", []), 1):
+        t = (m.get("takeaway") or "").strip()
+        if not t:
+            continue
+        out.append(textwrap.fill(f"{i:>2}. {t}", width=min(gen, 100),
+                                 subsequent_indent="    "))
+    return "\n".join(out)
+
+
+def markdown(veri, p):
+    r = veri.get("results", [])
+    s = [f"# Consensus: {p['query']}", ""]
+    ek = {k: v for k, v in p.items() if k != "query"}
+    s.append(f"- Tarih: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    s.append(f"- Sonuç: {len(r)} (sayfa {veri.get('page', 0)})")
+    if ek:
+        s.append("- Filtre: " + ", ".join(f"`{k}={v}`" for k, v in sorted(ek.items())))
+    s += ["", "| # | Yıl | Atıf | Q | Tür | Dergi | Başlık | DOI |",
+          "|---|---|---|---|---|---|---|---|"]
+    for i, m in enumerate(r, 1):
+        q = m.get("sjr_best_quartile")
+        doi = (m.get("doi") or "").strip()
+        atif = m.get("citation_count")          # 0 geçerli değer, "bilinmiyor" değil
+        s.append(f"| {i} | {m.get('publish_year') or ''} | {atif if atif is not None else ''} | "
+                 f"{('Q'+str(q)) if q else ''} | {m.get('study_type') or ''} | "
+                 f"{(m.get('journal_name') or '').replace('|', '/')} | "
+                 f"{(m.get('title') or '').replace('|', '/')} | "
+                 f"{('`'+doi+'`') if doi else '—'} |")
+    s += ["", "## Özetler", ""]
+    for i, m in enumerate(r, 1):
+        t = (m.get("takeaway") or "").strip()
+        if t:
+            s.append(f"{i}. {t}")
+    s += ["", "## Bağlantılar", ""]
+    for i, m in enumerate(r, 1):
+        s.append(f"{i}. [{m.get('title') or '(başlıksız)'}]({m.get('url') or ''})")
+    return "\n".join(s) + "\n"
+
+
+def komut_ara(a):
+    p = parametreler(a)
+    yol = ONBELLEK / f"{iz(p)}.json"
+    onbellekten = yol.exists() and not a.tazele
+    sure = 0.0
+
+    if onbellekten:
+        veri = json.loads(yol.read_text(encoding="utf-8"))
+    else:
+        veri, sure = ag(p, anahtar())
+        ONBELLEK.mkdir(parents=True, exist_ok=True)
+        yol.write_text(json.dumps(veri, ensure_ascii=False, indent=1), encoding="utf-8")
+        gunlukle(p, veri)
+
+    if a.json:
+        print(yol)
+        return
+
+    print(tablo(veri, p, onbellekten, sure))
+    if not a.ozet_yok:
+        print(ozetler(veri))
+
+    if a.cikti:
+        Path(a.cikti).write_text(markdown(veri, p), encoding="utf-8")
+        print(f"\nyazıldı: {a.cikti}")
+
+    print(f"\nham JSON: {yol}")
+    if not onbellekten:
+        n = len(bu_ay(kayitlar()))
+        print(f"kullanım: bu ay CLI'den {n}. çağrı (plan: {AYLIK_KREDI}/ay, "
+              f"MCP kullanımı bu sayıya DAHİL DEĞİL)")
+        if n >= UYARI_ESIGI:
+            print(f"  ! eşik aşıldı ({UYARI_ESIGI}) — dashboard'daki gerçek kalanı kontrol et")
+
+
+def komut_kota(a):
+    kk = kayitlar()
+    ay = bu_ay(kk)
+    print(f"yerel günlük: {GUNLUK}")
+    print(f"toplam kayıtlı çağrı : {len(kk)}")
+    print(f"bu ay (CLI)          : {len(ay)} / {AYLIK_KREDI}")
+    print()
+    print("NOT: bu sayı yalnız bu betiğin yaptığı çağrıları kapsar. MCP sunucusu")
+    print("     (mcp.consensus.app) AYNI havuzdan yer ama buradan geçmez — yani bu")
+    print("     sayı alt sınırdır. Gerçek kalan: consensus.app dashboard, 'current period'.")
+    if ay:
+        print("\nson çağrılar:")
+        for k in ay[-10:]:
+            print(f"  {k['zaman'][:16].replace('T', ' ')}  "
+                  f"s{k.get('sayfa', 0)}  {k.get('sonuc', '?'):>2} sonuç  "
+                  f"{kirp(k.get('sorgu'), 60)}")
+
+
+def komut_onbellek(a):
+    dosyalar = sorted(ONBELLEK.glob("*.json")) if ONBELLEK.exists() else []
+    boyut = sum(f.stat().st_size for f in dosyalar)
+    print(f"önbellek: {ONBELLEK}")
+    print(f"{len(dosyalar)} kayıt, {boyut/1024:.1f} KB")
+    if a.temizle:
+        for f in dosyalar:
+            f.unlink()
+        print(f"silindi: {len(dosyalar)} dosya "
+              f"(bundan sonra aynı sorgular yeniden kota harcar)")
+    elif dosyalar:
+        print("\nen yeniler:")
+        for f in sorted(dosyalar, key=lambda x: x.stat().st_mtime, reverse=True)[:8]:
+            try:
+                d = json.loads(f.read_text(encoding="utf-8"))
+                n = len(d.get("results", []))
+            except Exception:
+                n = "?"
+            t = datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+            print(f"  {t}  {n:>2} sonuç  {f.name}")
+
+
+def main():
+    ana = argparse.ArgumentParser(
+        prog="consensus",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Consensus akademik arama (220M makale) — terminalden.",
+        epilog=textwrap.dedent("""\
+            ÖRNEKLER
+              consensus ara "MGRIT for compressible flow"
+              consensus ara "shock buffet onset" --yil-min 2015 --alan eng -o buffet.md
+              consensus ara "creatine cognition" --tur "rct,meta-analysis" --insan
+              consensus kota
+              consensus onbellek --temizle
+
+            KOTA
+              Ücretsiz plan 30 kredi/ay. 1 çağrı = 1 kredi (ölçüldü). API ve MCP
+              AYNI havuzu paylaşır. Sunucu kalan kotayı söylemez; buradaki sayaç
+              yalnız CLI çağrılarını görür. Aynı sorgu önbellekten gelir, kota yemez.
+            """))
+    alt = ana.add_subparsers(dest="komut")
+
+    a1 = alt.add_parser("ara", help="makale ara (kota harcar)",
+                        formatter_class=argparse.RawDescriptionHelpFormatter)
+    a1.add_argument("sorgu", help="arama sorgusu (soru cümlesi de olabilir)")
+    a1.add_argument("-o", "--cikti", metavar="DOSYA.md", help="markdown rapor yaz")
+    a1.add_argument("--json", action="store_true", help="yalnız ham JSON yolunu bas")
+    a1.add_argument("--ozet-yok", action="store_true", help="takeaway özetlerini basma")
+    a1.add_argument("--tazele", action="store_true",
+                    help="önbelleği yok say, yeniden çağır (KOTA HARCAR)")
+    f = a1.add_argument_group("filtreler")
+    f.add_argument("--yil-min", type=int, metavar="YIL")
+    f.add_argument("--yil-max", type=int, metavar="YIL")
+    f.add_argument("--ay-min", type=int, metavar="AY")
+    f.add_argument("--ay-max", type=int, metavar="AY")
+    f.add_argument("--tur", metavar="LISTE",
+                   help="study_types, virgülle: rct, meta-analysis, "
+                        "systematic review, cohort study …")
+    f.add_argument("--sjr-min", type=int, metavar="Q", help="SJR çeyreği alt sınır")
+    f.add_argument("--sjr-max", type=int, metavar="Q",
+                   help="SJR çeyreği üst sınır (1 = en iyi)")
+    f.add_argument("--atif-min", type=int, metavar="N")
+    f.add_argument("--ornek-min", type=int, metavar="N", help="asgari örneklem")
+    f.add_argument("--alan", metavar="ALAN", help="domain: med, bio, cs, psych, econ, eng …")
+    f.add_argument("--dergi", metavar="AD")
+    f.add_argument("--yayinci", metavar="AD")
+    f.add_argument("--ulke", metavar="ULKE")
+    f.add_argument("--sayfa", type=int, metavar="N",
+                   help="sayfa numarası (her sayfa AYRI kredi)")
+    f.add_argument("--insan", action="store_true", help="yalnız insan çalışmaları")
+    f.add_argument("--kontrollu", action="store_true", help="yalnız kontrollü çalışmalar")
+    f.add_argument("--acik-erisim", action="store_true")
+    f.add_argument("--on-baski-haric", action="store_true", help="preprint'leri ele")
+    f.add_argument("--klinik-kilavuz", action="store_true")
+    f.add_argument("--tibbi-mod", action="store_true",
+                   help="medical_mode: üst düzey tıp dergileri ve kılavuzlar")
+    f.add_argument("--skor", action="store_true", help="anlamsal ilgi skoru ekle")
+    f.add_argument("--tam-metin", action="store_true",
+                   help="tam metin alıntıları — ÜCRETLİ plan özelliği, "
+                        "ücretsiz planda 403 dönebilir")
+    a1.set_defaults(is_=komut_ara)
+
+    a2 = alt.add_parser("kota", help="yerel kullanım sayacı")
+    a2.set_defaults(is_=komut_kota)
+
+    a3 = alt.add_parser("onbellek", help="önbellek durumu")
+    a3.add_argument("--temizle", action="store_true", help="tüm önbelleği sil")
+    a3.set_defaults(is_=komut_onbellek)
+
+    # alt komut yazılmadıysa ilk argüman sorgu sayılır: consensus "sorgu"
+    argv = sys.argv[1:]
+    if argv and argv[0] not in ("ara", "kota", "onbellek", "-h", "--help"):
+        argv = ["ara"] + argv
+
+    a = ana.parse_args(argv)
+    if not getattr(a, "is_", None):
+        ana.print_help()
+        sys.exit(0)
+    a.is_(a)
+
+
+if __name__ == "__main__":
+    main()

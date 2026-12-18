@@ -1,0 +1,3 @@
+{"soru": "anlamsal arama eşiğini nasıl seçmiştik?", "beklenen": ["vektor-hafiza-esik-olcumu"], "kume": "dev"}
+{"soru": "terminal paneli neden zellij ile kuruldu?", "beklenen": ["terminal-calisma-alani"], "kume": "holdout"}
+{"soru": "yarın İstanbul'da hava nasıl olacak?", "beklenen": [], "kume": "ilgisiz"}

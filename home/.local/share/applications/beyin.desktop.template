@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name={{VAULT_NAME}}
+Comment=Ikinci beyin vault ({{VAULT_PATH}})
+Exec=xdg-open "obsidian://open?vault={{VAULT_NAME}}"
+Icon=obsidian
+Terminal=false
+Categories=Office;Utility;

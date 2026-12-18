@@ -1,0 +1,34 @@
+#!/bin/bash
+# beyin — vault komut satırı. Kılavuz: README §5
+#   beyin ara "<soru>" [-n 5] [--threshold 0.68] [--rg]   anlamsal arama (yerel vektör deposu), yoksa grep fallback
+#   beyin sync [--dry-run|--full|--status]                vault → yerel vektör deposu senkron (Ollama; vektor modülü)
+#   beyin takvim [kur|kaldir] [--gece N --saat SS:DD --gunler 1-5]   geçmiş arşivini gece takvimiyle derlet
+set -u
+VAULT="${BEYIN_VAULT:-{{VAULT_PATH}}}"
+PY="$VAULT/.venv-mem0/bin/python"      # numpy+httpx burada; klasör adı tarihsel
+[ -x "$PY" ] || PY=$(command -v python3)
+
+if [ -f "$VAULT/.claude/beyin.env" ]; then
+  set -a; . "$VAULT/.claude/beyin.env"; set +a
+fi
+export BEYIN_INVOKED_BY=beyin-scripts PYTHONDONTWRITEBYTECODE=1
+
+RUN=()
+[ -n "${BEYIN_CPUSET:-}" ] && command -v taskset >/dev/null 2>&1 && RUN=(taskset -c "$BEYIN_CPUSET")
+
+cmd="${1:-}"; shift 2>/dev/null || :
+case "$cmd" in
+  ara|sync)
+    s="$VAULT/.claude/scripts/beyin_ara.py"; [ "$cmd" = sync ] && s="$VAULT/.claude/scripts/vektor_sync.py"
+    if [ ! -f "$s" ]; then
+      [ "$cmd" = ara ] || { echo "vektor modülü kurulu değil (kur.sh --ile vektor)"; exit 2; }
+      echo "(vektor modülü yok; düz metin araması)"; exec grep -rniI --include='*.md' -- "$*" "$VAULT"
+    fi
+    exec ${RUN[@]+"${RUN[@]}"} "$PY" "$s" "$@" ;;
+  takvim)
+    unset BEYIN_INVOKED_BY
+    exec python3 "$VAULT/.claude/scripts/gecmis_takvim.py" "$@" ;;
+  *)
+    sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2 ;;
+esac

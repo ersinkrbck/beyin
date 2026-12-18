@@ -1,0 +1,198 @@
+#!/bin/bash
+# indir — bir URL'yi paralel parçalara bölerek indirir.
+#
+# Yavaş sunucuların çoğu bağlantı BAŞINA hız sınırı uygular, toplam bant
+# genişliğine değil. Dosyayı N parçaya bölüp N ayrı bağlantıyla çekmek bu
+# durumda doğrusala yakın hızlanma verir (ölçüm: 18,8 KB/s -> 244 KB/s, 13x).
+#
+# Kullanım:  indir <url> [-o dosya] [-n parça] [-c] [-t saniye]
+# Ayrıntı:   indir -h
+
+set -uo pipefail
+
+PARCA=16
+CIKTI=""
+DEVAM=0
+ZAMAN_ASIMI=0
+SESSIZ=0
+BASLIK_EK=()
+
+yardim() {
+  cat <<'YARDIM'
+indir — URL'yi paralel parçalara bölerek indirir
+
+KULLANIM
+  indir <url> [seçenekler]
+
+SEÇENEKLER
+  -o <dosya>    Çıktı dosyası (varsayılan: URL'deki ad)
+  -n <sayı>     Paralel parça sayısı (varsayılan: 16, en fazla 64)
+  -c            Devam et: tam inmiş parçaları yeniden indirme
+  -t <saniye>   Parça başına zaman aşımı (varsayılan: sınırsız)
+  -H <başlık>   Ek HTTP başlığı, örn: -H "Cookie: a=b"  (birden çok kez yazılabilir)
+  -q            Sessiz: ilerleme çubuğunu gösterme
+  -h            Bu yardım
+
+ÖRNEKLER
+  indir https://ornek.com/dosya.iso
+  indir https://ornek.com/dosya.iso -o ~/Downloads/x.iso -n 24
+  indir https://ornek.com/buyuk.zip -c          # yarıda kalanı sürdür
+
+NOTLAR
+  * Sunucu Range isteğini desteklemiyorsa tek bağlantıya düşer (uyarı verir).
+  * Parçalar "<dosya>.parts/" altında tutulur, birleşince silinir.
+  * Ctrl+C: parçalar korunur, "-c" ile kaldığı yerden devam eder.
+  * Çok fazla parça bazı sunucularda bağlantı reddine yol açar; 8-24 arası iyi.
+YARDIM
+}
+
+hata() { printf 'indir: %s\n' "$1" >&2; exit 1; }
+
+# --- argümanlar ---
+URL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) yardim; exit 0 ;;
+    -o) CIKTI="${2:-}"; [ -n "$CIKTI" ] || hata "-o bir dosya adı ister"; shift 2 ;;
+    -n) PARCA="${2:-}"; shift 2 ;;
+    -c) DEVAM=1; shift ;;
+    -q) SESSIZ=1; shift ;;
+    -t) ZAMAN_ASIMI="${2:-}"; shift 2 ;;
+    -H) [ -n "${2:-}" ] || hata "-H bir başlık ister"; BASLIK_EK+=(-H "$2"); shift 2 ;;
+    -*) hata "bilinmeyen seçenek: $1  (indir -h)" ;;
+    *)  [ -z "$URL" ] || hata "birden fazla URL verildi"; URL="$1"; shift ;;
+  esac
+done
+
+[ -n "$URL" ] || { yardim; exit 1; }
+command -v curl >/dev/null || hata "curl bulunamadı"
+
+case "$PARCA" in ''|*[!0-9]*) hata "-n bir sayı olmalı" ;; esac
+[ "$PARCA" -ge 1 ] || hata "-n en az 1 olmalı"
+[ "$PARCA" -le 64 ] || hata "-n en fazla 64 olabilir"
+case "$ZAMAN_ASIMI" in ''|*[!0-9]*) hata "-t bir sayı olmalı" ;; esac
+
+# --- başlık: yönlendirmeleri çöz, boyut ve Range desteğini öğren ---
+[ "$SESSIZ" = 1 ] || printf 'Sunucu sorgulanıyor...\n'
+BASLIK=$(curl -sIL --max-time 60 "${BASLIK_EK[@]}" "$URL" 2>/dev/null)
+[ -n "$BASLIK" ] || hata "sunucuya ulaşılamadı: $URL"
+
+GERCEK_URL=$(curl -sIL --max-time 60 "${BASLIK_EK[@]}" -o /dev/null -w '%{url_effective}' "$URL" 2>/dev/null)
+[ -n "$GERCEK_URL" ] && URL="$GERCEK_URL"
+
+DURUM=$(printf '%s' "$BASLIK" | grep -E '^HTTP/' | tail -1 | awk '{print $2}')
+case "$DURUM" in
+  2*) ;;
+  "") hata "HTTP yanıtı okunamadı" ;;
+  *)  hata "sunucu HTTP $DURUM döndü" ;;
+esac
+
+# Son yanıttaki content-length ve accept-ranges (yönlendirme zincirinin sonu)
+SON=$(printf '%s' "$BASLIK" | awk 'BEGIN{RS="\r\n\r\n"} /^HTTP\// {son=$0} END{print son}')
+TOPLAM=$(printf '%s' "$SON" | grep -i '^content-length:' | tail -1 | tr -d '\r' | awk '{print $2}')
+RANGE=$(printf '%s' "$SON" | grep -i '^accept-ranges:' | tail -1 | tr -d '\r' | awk '{print tolower($2)}')
+
+# --- çıktı adı ---
+if [ -z "$CIKTI" ]; then
+  # Content-Disposition varsa onu, yoksa URL'nin son parçasını kullan
+  CIKTI=$(printf '%s' "$SON" | grep -i '^content-disposition:' | tail -1 | tr -d '\r' \
+          | sed -n 's/.*filename\*\?=\(UTF-8'"''"'\)\?"\?\([^";]*\)"\?.*/\2/p')
+  if [ -z "$CIKTI" ]; then
+    CIKTI="${URL%%\?*}"; CIKTI="${CIKTI%%#*}"; CIKTI="${CIKTI##*/}"
+  fi
+  [ -n "$CIKTI" ] || CIKTI="indirilen"
+fi
+mkdir -p "$(dirname -- "$CIKTI")" 2>/dev/null
+
+# --- Range desteklenmiyorsa tek bağlantı ---
+if [ "$RANGE" != "bytes" ] || [ -z "$TOPLAM" ] || [ "$TOPLAM" -le 0 ] 2>/dev/null; then
+  printf 'indir: sunucu parçalı indirmeyi desteklemiyor, tek bağlantıya düşülüyor\n' >&2
+  if [ "$SESSIZ" = 1 ]; then
+    curl -fL -s "${BASLIK_EK[@]}" -o "$CIKTI" "$URL" || hata "indirme başarısız"
+  else
+    curl -fL --progress-bar "${BASLIK_EK[@]}" -o "$CIKTI" "$URL" || hata "indirme başarısız"
+  fi
+  printf '%s  (%s bayt)\n' "$CIKTI" "$(wc -c < "$CIKTI" | tr -d ' ')"
+  exit 0
+fi
+
+# Parça sayısı dosyadan büyük olmasın
+[ "$PARCA" -gt "$TOPLAM" ] && PARCA=1
+
+PDIR="${CIKTI}.parts"
+mkdir -p -- "$PDIR" || hata "parça dizini oluşturulamadı: $PDIR"
+[ "$DEVAM" = 1 ] || rm -f -- "$PDIR"/p*
+
+BOY=$(( (TOPLAM + PARCA - 1) / PARCA ))
+
+if [ "$SESSIZ" != 1 ]; then
+  printf 'Dosya : %s\n' "$CIKTI"
+  printf 'Boyut : %s bayt (%s MB)\n' "$TOPLAM" "$(( TOPLAM / 1048576 ))"
+  printf 'Parça : %s adet x ~%s MB\n\n' "$PARCA" "$(( BOY / 1048576 ))"
+fi
+
+# --- parçaları başlat ---
+TOP=()
+i=0
+while [ "$i" -lt "$PARCA" ]; do
+  bas=$(( i * BOY ))
+  son=$(( bas + BOY - 1 ))
+  [ "$son" -ge "$TOPLAM" ] && son=$(( TOPLAM - 1 ))
+  bekle=$(( son - bas + 1 ))
+  dosya="$PDIR/p$(printf '%03d' "$i")"
+
+  if [ "$DEVAM" = 1 ] && [ -f "$dosya" ] && [ "$(wc -c < "$dosya" | tr -d ' ')" -eq "$bekle" ]; then
+    i=$(( i + 1 )); continue      # bu parça zaten tam
+  fi
+
+  zopt=()
+  [ "$ZAMAN_ASIMI" -gt 0 ] && zopt=(--max-time "$ZAMAN_ASIMI")
+  curl -sf --retry 5 --retry-delay 3 --retry-all-errors "${zopt[@]}" "${BASLIK_EK[@]}" \
+       --range "$bas-$son" -o "$dosya" "$URL" &
+  TOP+=($!)
+  i=$(( i + 1 ))
+done
+
+temizle() { printf '\nindir: durduruldu. "-c" ile kaldığı yerden sürdürebilirsin.\n' >&2; kill "${TOP[@]}" 2>/dev/null; exit 130; }
+trap temizle INT TERM
+
+# --- ilerleme ---
+if [ "$SESSIZ" != 1 ] && [ "${#TOP[@]}" -gt 0 ]; then
+  t0=$(date +%s); onceki=0
+  while kill -0 "${TOP[0]}" 2>/dev/null || [ "$(jobs -rp | wc -l)" -gt 0 ]; do
+    simdi=$(cat -- "$PDIR"/p* 2>/dev/null | wc -c)
+    gecen=$(( $(date +%s) - t0 )); [ "$gecen" -lt 1 ] && gecen=1
+    hiz=$(( (simdi - onceki) ))
+    yuzde=$(( simdi * 100 / TOPLAM ))
+    kalan="?"
+    [ "$hiz" -gt 0 ] && kalan="$(( (TOPLAM - simdi) / hiz ))s"
+    printf '\r  %3s%%  %6s / %s MB   %5s KB/s   kalan ~%s    ' \
+      "$yuzde" "$(( simdi / 1048576 ))" "$(( TOPLAM / 1048576 ))" "$(( hiz / 1024 ))" "$kalan"
+    onceki=$simdi
+    sleep 1
+  done
+  printf '\r%*s\r' 70 ''
+fi
+
+# --- bitmesini bekle, hataları topla ---
+HATA=0
+for p in "${TOP[@]}"; do wait "$p" || HATA=1; done
+trap - INT TERM
+
+if [ "$HATA" = 1 ]; then
+  printf 'indir: bazı parçalar indirilemedi. "indir %s -o %s -c" ile tekrar dene.\n' "$URL" "$CIKTI" >&2
+  exit 1
+fi
+
+# --- birleştir ve doğrula ---
+cat -- "$PDIR"/p* > "$CIKTI" || hata "parçalar birleştirilemedi"
+GERCEK=$(wc -c < "$CIKTI" | tr -d ' ')
+
+if [ "$GERCEK" -ne "$TOPLAM" ]; then
+  printf 'indir: BOYUT UYUŞMUYOR — beklenen %s, inen %s. Parçalar korundu: %s\n' \
+    "$TOPLAM" "$GERCEK" "$PDIR" >&2
+  exit 1
+fi
+
+rm -rf -- "$PDIR"
+printf '%s  (%s bayt) ✓\n' "$CIKTI" "$GERCEK"

@@ -1,0 +1,54 @@
+% yayinGrafik — standalone PGFplots çizim şablonu (line/scatter).
+% Derleme:  bash makeGraph.sh template.tex      (PDF + PNG üretir)
+%     veya: pdflatex template.tex               (sadece PDF)
+% Tüm kurallar: PGFPLOTS_RULES.md (aynı dizinde). Boyut 7.5x6cm DEĞİŞMEZ.
+% Yanındaki data.csv yalnızca bu şablonun kendi başına derlenmesi için örnektir;
+% yeni figürde kopyalama, kendi verini koy.
+\documentclass[tikz]{standalone}
+\usepackage{pgfplots}
+\pgfplotsset{compat=newest}
+
+\begin{document}
+\begin{tikzpicture}
+\begin{axis}[
+    width=7.5cm, height=6cm,
+    xlabel={$x$ [unit]},
+    ylabel={$y$ [unit]},
+    xmin=0, xmax=1,
+    ymin=0, ymax=1,
+    % Explicit tick + label listeleri (precision kontrolü için ZORUNLU):
+    xtick={0, 0.2, 0.4, 0.6, 0.8, 1.0},
+    xticklabels={$0.0$, $0.2$, $0.4$, $0.6$, $0.8$, $1.0$},
+    ytick={0, 0.2, 0.4, 0.6, 0.8, 1.0},
+    yticklabels={$0.0$, $0.2$, $0.4$, $0.6$, $0.8$, $1.0$},
+    tick align=inside, tick pos=left,
+    scaled x ticks=false, scaled y ticks=false,
+    grid=both,
+    major grid style={line width=0.3pt, gray},
+    minor grid style={line width=0.12pt, black!15},
+    minor tick num=1,
+    % Legend: dışarıda, altta, ortada, çerçevesiz; girdiler arası boşluk
+    legend style={at={(0.5,-0.35)}, anchor=north, legend columns=-1, draw=none,
+                  /tikz/every even column/.append style={column sep=0.4cm}},
+]
+
+% Referans / analitik eğri: siyah, dashed, 1pt
+\addplot[black, line width=1pt, dashed, domain=0:1] {x^2};
+\addlegendentry{Analytical}
+
+% Sayısal veri (dosyadan): renk sırasının ilki, solid, 0.6pt, MARKER YOK
+% data.csv: "col1,col2" başlığıyla iki sütun
+\addplot[blue, line width=0.6pt]
+    table[x=col1, y=col2, col sep=comma] {data.csv};
+\addlegendentry{Numerical}
+
+% Sonraki seriler, sırayla: red, black, cyan!80!black, magenta!70!black,
+% green!20!black, gray.
+
+% Scatter / master-curve (her nokta bağımsız bir koşu/ölçüm ise) MARKER serbest:
+% \addplot[only marks, mark=*, mark size=2.5pt, blue]
+%     table[x=col1, y=col2, col sep=comma] {points.csv};
+
+\end{axis}
+\end{tikzpicture}
+\end{document}

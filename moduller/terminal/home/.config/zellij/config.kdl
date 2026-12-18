@@ -1,0 +1,8 @@
+// Beyin terminal düzeni (2026-09-14). Kılavuz: {{VAULT_PATH}}/🛠️ 600-Arsenal/terminal.md
+// theme "tokyo-night"
+pane_frames false
+show_startup_tips false
+show_release_notes false
+default_layout "claude"
+scrollback_editor "vim"
+// Alt+f: yüzen pencereleri göster/gizle (varsayılan); Ctrl+q: çık (varsayılan)

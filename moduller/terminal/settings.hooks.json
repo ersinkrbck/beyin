@@ -1,0 +1,50 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"{{VAULT_PATH}}/.claude/hooks/global-wrap.sh\" panel-kapat",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"{{VAULT_PATH}}/.claude/hooks/global-wrap.sh\" panel-kapat",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"{{VAULT_PATH}}/.claude/hooks/global-wrap.sh\" panel-pre",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Read|Edit|Write|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"{{VAULT_PATH}}/.claude/hooks/global-wrap.sh\" panel-post",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

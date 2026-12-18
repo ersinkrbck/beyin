@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""kunye — akademik künye doğrulama ve açık erişim indirme aracı.
+
+Neden var: yapay zekâ taraması (yz web, Consensus, sohbet çıktısı) künye ÜRETİR,
+kaynak üretmez. Ölçüm (29 Eyl 2026, bir literatür taramasında): `yz web`in verdiği
+19 künyeden 10'u hatalıydı (%53) — DOI geçerli ama bambaşka makaleye gidiyor,
+yazar/yıl yanlış, yanlış dergi, yanlış arXiv numarası. Uydurulmuş künye uydurulmuş
+sayıdan tehlikelidir: DOI'si olduğu için doğrulanmış görünür ve kaynakçaya girer.
+
+Zincir: Crossref DOI → tutmazsa Crossref başlık araması (DOI'yi DÜZELTİR) →
+Unpaywall açık erişim → `indir` ile PDF (bütünlük doğrulamalı) → markdown rapor.
+
+Kullanım:
+    kunye <girdi> [-o DİZİN] [--indir] [--rapor DOSYA]
+    kunye --consensus [son|<hash>] [--indir]      # Consensus önbelleğinden (kota harcamaz)
+    kunye 10.2514/1.j054512 10.1007/s44245-024-00080-5 --indir
+
+<girdi>: .bib | .ris | .csv | .json (Consensus) | düz metin (satır başına DOI veya başlık)
+         ya da doğrudan komut satırında DOI/başlık.
+
+Seçenekler:
+    -o, --dizin DİZİN   indirme dizini (varsayılan: .)
+    --indir             açık erişim bulunanları indir (varsayılan: indirme)
+    --rapor DOSYA       markdown rapor yolu (varsayılan: <dizin>/dogrulama_raporu.md)
+    --eposta ADRES      Crossref/Unpaywall nezaket adresi
+    --sessiz            yalnız özet bas
+
+Dosya adı düzeni: <yazar soyadı><iki haneli yıl>.pdf — mazumder24.pdf, schmitt79.pdf.
+Çakışmada sonuna harf eklenir (li23a, li23b).
+
+İlgili araçlar: `consensus` (arama, kotalı), `yz web` (tarama), `indir` (paralel indirme).
+Kılavuz: bu klasördeki kunye.md
+"""
+import argparse, csv, json, os, re, subprocess, sys, time, urllib.parse, urllib.request
+from pathlib import Path
+
+VARSAYILAN_EPOSTA = os.environ.get("KUNYE_EPOSTA", "")  # Unpaywall e-posta ister; env ya da --eposta
+DOI_RE = re.compile(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+")
+# Cloudflare / bot engelli: parçalı indirme de aşmaz, kurum tarayıcısı gerekir
+ENGELLI = ("sciencedirect.com", "mdpi.com", "link.springer.com", "downloads.hindawi.com",
+           "onlinelibrary.wiley.com", "arc.aiaa.org", "consensus.app", "re.public.polimi.it",
+           "sto.nato.int", "tandfonline.com", "journals.sagepub.com", "dergipark.org.tr")
+CONSENSUS_ONBELLEK = Path.home() / ".cache" / "consensus"
+
+
+def ag(url, basliklar, deneme=3, zaman=45):
+    for k in range(deneme):
+        try:
+            return urllib.request.urlopen(urllib.request.Request(url, headers=basliklar),
+                                          timeout=zaman).read()
+        except Exception:
+            if k == deneme - 1:
+                raise
+            time.sleep(4)
+
+
+# ─────────────────────────── girdi çözümleme ───────────────────────────
+
+def _bibtex(ham):
+    for blok in re.split(r"\n(?=@)", ham):
+        m = DOI_RE.search(blok)
+        t = re.search(r"title\s*=\s*[{\"]+(.+?)[}\"]+\s*,", blok, re.S | re.I)
+        if m or t:
+            yield (m.group(0) if m else None,
+                   " ".join(t.group(1).split()) if t else None)
+
+
+def _ris(ham):
+    for blok in re.split(r"\nER\s+-", ham):
+        m = DOI_RE.search(blok)
+        t = re.search(r"^TI\s+-\s*(.+)$", blok, re.M)
+        if m or t:
+            yield (m.group(0) if m else None, t.group(1).strip() if t else None)
+
+
+def _csv(ham):
+    for sat in csv.DictReader(ham.splitlines()):
+        alt = {k.lower().strip(): (v or "") for k, v in sat.items() if k}
+        doi = next((alt[k] for k in alt if "doi" in k and alt[k]), "")
+        bas = next((alt[k] for k in alt if k in ("title", "başlık", "baslik", "name")), "")
+        m = DOI_RE.search(doi)
+        if m or bas:
+            yield (m.group(0) if m else None, bas.strip() or None)
+
+
+def _consensus_json(veri):
+    """Consensus API çıktısı: {'results': [{doi, title, authors, ...}]}"""
+    for p in veri.get("results", veri.get("papers", [])):
+        doi = (p.get("doi") or "").strip() or None
+        yield (doi, (p.get("title") or "").strip() or None)
+
+
+def _duz(ham):
+    for sat in ham.splitlines():
+        sat = sat.strip()
+        if not sat or sat.startswith("#"):
+            continue
+        m = DOI_RE.search(sat)
+        yield (m.group(0), None) if m else (None, sat)
+
+
+def girdiyi_coz(kaynak):
+    """kaynak: dosya yolu ya da doğrudan DOI/başlık dizgisi."""
+    p = Path(kaynak)
+    if not p.exists():
+        m = DOI_RE.search(kaynak)
+        return [(m.group(0), None)] if m else [(None, kaynak)]
+    ham = p.read_text(encoding="utf-8", errors="replace")
+    if p.suffix.lower() == ".json":
+        try:
+            return list(_consensus_json(json.loads(ham)))
+        except Exception:
+            pass
+    if ham.lstrip().startswith("@") or "\n@" in ham:
+        return list(_bibtex(ham))
+    if re.search(r"^TY\s+-", ham, re.M):
+        return list(_ris(ham))
+    if p.suffix.lower() in (".csv", ".tsv"):
+        return list(_csv(ham))
+    return list(_duz(ham))
+
+
+def consensus_sec(hangi):
+    """Consensus önbelleğinden JSON seç: 'son' ya da hash öneki."""
+    if not CONSENSUS_ONBELLEK.is_dir():
+        sys.exit(f"Consensus önbelleği yok: {CONSENSUS_ONBELLEK}")
+    dosyalar = sorted(CONSENSUS_ONBELLEK.glob("*.json"), key=lambda f: f.stat().st_mtime)
+    if not dosyalar:
+        sys.exit("Consensus önbelleği boş — önce `consensus ara \"...\"` çalıştır.")
+    if hangi in (None, "son"):
+        return dosyalar[-1]
+    esles = [f for f in dosyalar if f.name.startswith(hangi)]
+    if not esles:
+        sys.exit(f"Önbellekte '{hangi}' ile başlayan kayıt yok. Mevcut: "
+                 + ", ".join(f.name[:12] for f in dosyalar))
+    return esles[-1]
+
+
+# ─────────────────────────── doğrulama ───────────────────────────
+
+def ozet(d):
+    a = d.get("author", [])
+    isim = "; ".join((x.get("family", "") + " " + x.get("given", "")[:1] + ".").strip()
+                     for x in a[:3]) + (" ve ark." if len(a) > 3 else "")
+    t = d.get("title"); t = t[0] if isinstance(t, list) else (t or "")
+    ct = d.get("container-title"); ct = ct[0] if isinstance(ct, list) else (ct or "")
+    return {"doi": d.get("DOI", ""), "yazar": isim or "—", "baslik": t, "dergi": ct,
+            "yil": (d.get("issued", {}).get("date-parts", [[None]])[0] or [None])[0],
+            "cilt": d.get("volume", ""), "sayfa": d.get("page", ""),
+            "tip": d.get("type", ""), "atif": d.get("is-referenced-by-count", 0)}
+
+
+def crossref_doi(doi, ua):
+    try:
+        return ozet(json.loads(ag(f"https://doi.org/{doi}",
+                   {**ua, "Accept": "application/vnd.citationstyles.csl+json"})))
+    except Exception:
+        return None
+
+
+def crossref_baslik(baslik, ua):
+    try:
+        u = "https://api.crossref.org/works?rows=1&query.bibliographic=" + urllib.parse.quote(baslik)
+        it = json.loads(ag(u, ua))["message"]["items"]
+        return ozet(it[0]) if it else None
+    except Exception:
+        return None
+
+
+def unpaywall(doi, eposta):
+    try:
+        r = json.loads(ag(f"https://api.unpaywall.org/v2/{doi}?email={eposta}", {}))
+        loc = r.get("best_oa_location") or {}
+        return bool(r.get("is_oa")), (loc.get("url_for_pdf") or loc.get("url") or "")
+    except Exception:
+        return None, ""
+
+
+def ayni_makale(a, b):
+    """İki başlık aynı çalışmayı mı gösteriyor? (4+ harfli ortak kelime sayısı)"""
+    ka = set(re.findall(r"\w{4,}", (a or "").lower()))
+    kb = set(re.findall(r"\w{4,}", (b or "").lower()))
+    return len(ka & kb) >= 2
+
+
+def indir_pdf(url, hedef):
+    """`indir` ile çek; %PDF başlığı VE %%EOF doğrula — yarım dosya bırakma."""
+    gecici = hedef.with_suffix(".part")
+    try:
+        subprocess.run(["indir", url, "-o", str(gecici), "-n", "8", "-q"],
+                       timeout=400, capture_output=True)
+    except Exception:
+        pass
+    if gecici.exists():
+        ham = gecici.read_bytes()
+        if ham[:4] == b"%PDF" and b"%%EOF" in ham[-2048:]:
+            gecici.rename(hedef)
+            return True
+        gecici.unlink(missing_ok=True)
+    for art in gecici.parent.glob(gecici.name + ".parts"):
+        subprocess.run(["rm", "-rf", str(art)], capture_output=True)
+    return False
+
+
+def ad_uret(k, kullanilan):
+    parca = k["yazar"].split(";")[0].split()
+    soy = re.sub(r"[^A-Za-zÇĞİÖŞÜçğıöşü]", "", parca[0] if parca else "anon").lower() or "anon"
+    kok = f"{soy}{str(k['yil'] or '')[-2:] or 'ty'}"
+    ad = kok
+    if ad in kullanilan:                       # li23 → li23a, li23b
+        for h in "abcdefghijklmnopqrstuvwxyz":
+            if kok + h not in kullanilan:
+                ad = kok + h; break
+    kullanilan.add(ad)
+    return ad + ".pdf"
+
+
+# ─────────────────────────── ana akış ───────────────────────────
+
+def main():
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("girdi", nargs="*")
+    ap.add_argument("-o", "--dizin", default=".")
+    ap.add_argument("--indir", action="store_true")
+    ap.add_argument("--rapor")
+    ap.add_argument("--consensus", nargs="?", const="son")
+    ap.add_argument("--eposta", default=VARSAYILAN_EPOSTA)
+    ap.add_argument("--sessiz", action="store_true")
+    ap.add_argument("-h", "--help", action="store_true")
+    a = ap.parse_args()
+    if a.help or (not a.girdi and not a.consensus):
+        print(__doc__); return
+
+    if not a.eposta:
+        sys.exit("kunye: e-posta gerekli (Crossref/Unpaywall nezaket adresi): KUNYE_EPOSTA=... ya da --eposta")
+    ua = {"User-Agent": f"kunye/1.0 (mailto:{a.eposta})"}
+    dizin = Path(a.dizin); dizin.mkdir(parents=True, exist_ok=True)
+
+    if a.consensus:
+        f = consensus_sec(a.consensus)
+        kayitlar = girdiyi_coz(str(f))
+        print(f"Consensus önbelleği: {f.name[:12]}…  ({len(kayitlar)} kayıt, kota harcanmadı)\n")
+    else:
+        kayitlar = []
+        for g in a.girdi:
+            kayitlar += girdiyi_coz(g)
+        print(f"{len(kayitlar)} kayıt okundu\n")
+
+    sonuc, kullanilan = [], set()
+    for i, (doi, baslik) in enumerate(kayitlar, 1):
+        k = crossref_doi(doi, ua) if doi else None
+        if k is None and baslik:
+            k = crossref_baslik(baslik, ua)
+        if k is None:
+            print(f"{i:3}. ✗ ÇÖZÜLEMEDİ — {doi or baslik}")
+            sonuc.append({"durum": "çözülemedi", "girdi": doi or baslik or "?"})
+            continue
+
+        uyari = ""
+        if doi and baslik and k["baslik"] and not ayni_makale(baslik, k["baslik"]):
+            dogru = crossref_baslik(baslik, ua)
+            if dogru and dogru["doi"].lower() != doi.lower():
+                if not a.sessiz:
+                    print(f"     ↳ DOI DÜZELTİLDİ: {doi} → {dogru['doi']}")
+                uyari = f"girdideki DOI (`{doi}`) yanlıştı, düzeltildi"
+                k = dogru
+            else:
+                uyari = "⚠ DOI başka makaleye gidiyor, doğrusu bulunamadı"
+
+        oa, url = unpaywall(k["doi"], a.eposta)
+        etiket = "AÇIK" if oa else ("PAYW" if oa is False else "?   ")
+        if not a.sessiz:
+            print(f"{i:3}. [{etiket}] {k['yazar']} ({k['yil']}) — {k['baslik'][:60]}")
+            print(f"      {k['dergi'][:50]} {k['cilt']} {k['sayfa']} | atıf {k['atif']} | doi:{k['doi']}"
+                  + (f"  ⚠ {uyari}" if uyari else ""))
+
+        indi = ""
+        if a.indir and oa and url:
+            if any(e in url for e in ENGELLI):
+                if not a.sessiz:
+                    print(f"      ⛔ {url.split('/')[2]} bot engelli — kurum tarayıcısı gerekir")
+            else:
+                hedef = dizin / ad_uret(k, kullanilan)
+                if hedef.exists():
+                    indi = hedef.name
+                    if not a.sessiz: print(f"      • zaten var: {hedef.name}")
+                elif indir_pdf(url, hedef):
+                    indi = hedef.name
+                    if not a.sessiz: print(f"      ✓ {hedef.name}")
+                else:
+                    if not a.sessiz: print(f"      ✗ inmedi: {url[:66]}")
+        sonuc.append({**k, "oa": oa, "url": url, "indi": indi, "uyari": uyari})
+        if not a.sessiz: print()
+
+    rapor = Path(a.rapor) if a.rapor else dizin / "dogrulama_raporu.md"
+    with rapor.open("w", encoding="utf-8") as f:
+        f.write(f"# Künye doğrulama raporu\n\n{len(kayitlar)} kayıt · "
+                f"{time.strftime('%Y-%m-%d %H:%M')}\n\n"
+                "| # | Künye | DOI | Erişim | Yerel | Not |\n|---|---|---|---|---|---|\n")
+        for i, r in enumerate(sonuc, 1):
+            if r.get("durum") == "çözülemedi":
+                f.write(f"| {i} | ✗ çözülemedi: `{r['girdi']}` | — | — | — | elle bak |\n"); continue
+            e = "açık" if r["oa"] else ("paywall" if r["oa"] is False else "?")
+            f.write(f"| {i} | {r['yazar']} ({r['yil']}). {r['baslik']}. *{r['dergi']}* "
+                    f"{r['cilt']} {r['sayfa']} | `{r['doi']}` | {e} | {r['indi'] or '—'} | {r['uyari']} |\n")
+
+    ac = sum(1 for r in sonuc if r.get("oa"))
+    iy = sum(1 for r in sonuc if r.get("indi"))
+    uy = sum(1 for r in sonuc if r.get("uyari"))
+    cz = sum(1 for r in sonuc if r.get("durum") == "çözülemedi")
+    print(f"→ {rapor}")
+    print(f"   {len(sonuc)} kayıt | {ac} açık erişim | {iy} indirildi | "
+          f"{uy} künye düzeltmesi/uyarısı | {cz} çözülemedi")
+
+
+if __name__ == "__main__":
+    main()

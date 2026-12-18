@@ -1,0 +1,18 @@
+{
+  "beyin": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "{{PYTHON3}} {{VAULT_PATH}}/.claude/scripts/antigravity_hooks.py pre-invocation",
+        "timeout": 15
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "{{PYTHON3}} {{VAULT_PATH}}/.claude/scripts/antigravity_hooks.py stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

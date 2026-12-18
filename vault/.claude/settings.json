@@ -1,0 +1,3 @@
+{
+  "_beyin_note": "Hook'lar burada DEGIL, ~/.claude/settings.json'da global olarak tanimli (global-wrap.sh). Buraya hook eklersen vault icinde cift tetiklenir."
+}

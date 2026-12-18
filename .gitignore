@@ -1,0 +1,5 @@
+dist/
+# gizli proje adları taşır, yalnız bu makinede durur
+uret/yasak-terimler.txt
+__pycache__/
+*.pyc

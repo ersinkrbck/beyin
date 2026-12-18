@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"{{VAULT_PATH}}/.claude/hooks/global-wrap.sh\" recall",
+            "timeout": 6
+          }
+        ]
+      }
+    ]
+  }
+}

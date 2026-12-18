@@ -1,0 +1,40 @@
+% yayinGrafik — tasinabilir standalone colorbar (kontur/alan figurleri icin).
+% Harici arac GEREKMEZ; coolToWarm-benzeri diverging palet inline tanimli.
+% Derleme:  bash makeGraph.sh colorbar.tex
+% Duzenle:  point meta min/max (aralik), xlabel (sembol + birim), xtick/xticklabels.
+% Colorblind-safe secenekler: asagidaki coolwarm (varsayilan), ya da `colormap/viridis`.
+% Gokkusagi/jet YASAK.
+\documentclass[tikz]{standalone}
+\usepackage{pgfplots}
+\pgfplotsset{compat=newest}
+
+% coolToWarm-benzeri (mavi -> acik gri -> kirmizi), 3 kontrol noktasi:
+\pgfplotsset{
+  colormap={coolwarm}{
+    rgb255=(59,76,192) rgb255=(221,221,221) rgb255=(180,4,38)
+  }
+}
+
+\begin{document}
+\begin{tikzpicture}
+\begin{axis}[
+    hide axis,
+    scale only axis,
+    height=0pt, width=0pt,
+    colormap name=coolwarm,          % viridis icin: colormap/viridis
+    colorbar horizontal,
+    point meta min=0,                % <-- veri minimumu
+    point meta max=1,                % <-- veri maksimumu
+    colorbar style={
+        width=6cm, height=0.45cm,
+        xlabel={$T$ $[\mathrm{K}]$}, % <-- sembol + birim
+        xtick={0, 0.5, 1},
+        xticklabels={$0$, $0.5$, $1$},
+        scaled x ticks=false,
+        tick align=outside,
+    },
+]
+\addplot[draw=none] coordinates {(0,0)};
+\end{axis}
+\end{tikzpicture}
+\end{document}

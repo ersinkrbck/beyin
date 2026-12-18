@@ -1,0 +1,52 @@
+NOTICE — Beyin
+
+Beyin, Ersin Karabacak (COSAM) tarafından geliştirilen ikinci beyin sistemidir. Motorun bir kısmı ve
+vault iskeleti, MIT lisanslı açık kaynak "avenoxbeyin" projesinin 2.3.0 sürümünden (Eylül 2026)
+türetilmiştir ve o zamandan beri büyük ölçüde değiştirilmiştir. MIT lisansının koşulu gereği aşağıdaki
+dosyalar için özgün telif bildirimi ve lisans metni korunur.
+
+Türetilmiş (değiştirilmiş) dosyalar — her birinin başında kaynak satırı vardır:
+  vault/.claude/scripts/flush.py
+  vault/.claude/scripts/compile.py
+  vault/.claude/scripts/_portalock.py
+  vault/.claude/scripts/graf_kontrol.py
+  vault/.claude/hooks/lib.sh
+  vault/.claude/hooks/session-start.sh
+  vault/.claude/hooks/session-end.sh
+  vault/.claude/hooks/pre-compact.sh
+  vault/.claude/hooks/prompt-counter.sh
+  vault/.claude/skills/beyin-doktor/SKILL.md
+  vault/.claude/skills/gecmis-import/SKILL.md
+  moduller/coklu-harness/vault/.claude/scripts/antigravity_hooks.py
+  moduller/coklu-harness/vault/.claude/scripts/render_antigravity_hooks.py
+  moduller/coklu-harness/vault/.claude/scripts/render_codex_hooks.py
+  vault/ klasör düzeni ve şablonları (CLAUDE.md, 🔮 850-Companion/*, 🎯 100-Command-Center/Dashboard.md,
+  📋 Templates/Note.md, knowledge/index.md, knowledge/log.md, .gitignore)
+
+Bu listede olmayan her dosya Beyin için yazılmıştır (ör. global-wrap.sh, gecmis_takvim.py, _sir_suzgec.py,
+companion_arsiv.py, kur.sh, coklu-harness dışındaki modüller) ve LICENSE'taki MIT lisansıyla dağıtılır. Motorun bu sürümdeki davranış farkları: MOTOR-NOTLARI.md.
+
+-------------------------------------------------------------------------------
+avenoxbeyin lisansı:
+
+MIT License
+
+Copyright (c) 2026 Avenox
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

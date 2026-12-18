@@ -1,0 +1,19 @@
+[Unit]
+Description=Ollama (yerel embedding — Beyin vektör hafızası)
+After=default.target
+
+[Service]
+# CPU sınırı istiyorsan (beyin.env BEYIN_CPUSET ile aynı aralık):
+#   ExecStart=/usr/bin/taskset -c 0-51 %h/.local/bin/ollama serve
+ExecStart=%h/.local/bin/ollama serve
+# Model bellekte kalsın: soğuk yükleme bir makinede 5-31 s ölçüldü (2026-09-14), recall hook'u 4 s bekler
+Environment=OLLAMA_HOST=127.0.0.1:11434
+Environment=OLLAMA_KEEP_ALIVE=-1
+Environment=OLLAMA_MAX_LOADED_MODELS=2
+# Servis kalkar kalkmaz embedding modelini ısıt
+ExecStartPost={{VAULT_PATH}}/.claude/scripts/ollama-isit.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
